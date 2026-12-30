@@ -154,7 +154,7 @@ body {
   margin-bottom: 18px;
 }
 
-.tab {
+.tab, .tab-link {
   border: none;
   background: transparent;
   color: var(--muted);
@@ -166,7 +166,13 @@ body {
   transition: background 0.15s, color 0.15s;
 }
 
-.tab:hover {
+.tab-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.tab:hover, .tab-link:hover {
   color: var(--text);
   background: rgba(255, 255, 255, 0.04);
 }
@@ -488,8 +494,8 @@ body { background: radial-gradient(ellipse at top left, #18374a 0, var(--bg) 52%
   .activity > div { padding: 10px 12px; }
   .activity strong { display: inline; margin-left: 10px; font-size: 18px; }
   .tabs { overflow-x: auto; flex-wrap: nowrap; }
-  .tab { flex: 0 0 auto; white-space: nowrap; }
-  .tab, .btn { min-height: 44px; }
+  .tab, .tab-link { flex: 0 0 auto; white-space: nowrap; }
+  .tab, .tab-link, .btn { min-height: 44px; }
   .topbar-actions, .card-head { flex-wrap: wrap; }
   .app-shell { padding: 14px 12px 32px; overflow-wrap: anywhere; }
   .login-card { padding: 24px 20px; }

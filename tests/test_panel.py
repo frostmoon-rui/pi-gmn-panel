@@ -267,6 +267,21 @@ class PanelHTTPTests(AioHTTPTestCase):
         blocked = await self.client.post('/api/auth/login', json={'password': 'test-panel-password-123'})
         self.assertEqual(blocked.status, 429)
 
+    async def test_optional_ssh_url_validated_and_auth_gated(self):
+        self.assertEqual(server._safe_https_url('https://ssh.example.org/'), 'https://ssh.example.org/')
+        for bad in ('', 'http://ssh.example.org/', 'javascript:alert(1)', 'https://user@ssh.example.org/', 'https://ssh.example.org/ "bad'):
+            self.assertEqual(server._safe_https_url(bad), '')
+        with patch.dict(os.environ, {'GMN_PANEL_SSH_URL': 'https://ssh.example.org'}):
+            app = server.create_app(password='test-panel-password-123', session_secret='s' * 32, qr_manager=MagicMock())
+            async with self.client.__class__(self.server.__class__(app)) as cli:
+                await cli.start_server()
+                anon = await (await cli.get('/api/auth/status')).json()
+                self.assertEqual(anon, {'authenticated': False})
+                login = await (await cli.post('/api/auth/login', json={'password': 'test-panel-password-123'})).json()
+                self.assertEqual(login.get('ssh_url'), 'https://ssh.example.org')
+                authed = await (await cli.get('/api/auth/status')).json()
+                self.assertEqual(authed.get('ssh_url'), 'https://ssh.example.org')
+
 
 class RepositoryHygieneTests(unittest.TestCase):
     def test_architecture_svg_is_valid_xml(self):

@@ -683,6 +683,18 @@ async function refreshActiveTab() {
 }
 
 /* ---------- Events ---------- */
+function setSshLink(url) {
+  const link = $('nav-ssh-link');
+  if (!link) return;
+  if (typeof url === 'string' && url.startsWith('https://')) {
+    link.href = url;
+    link.classList.remove('hidden');
+  } else {
+    link.removeAttribute('href');
+    link.classList.add('hidden');
+  }
+}
+
 function bindEvents() {
   $('ha-save').onsubmit = event => {
     event.preventDefault();
@@ -710,6 +722,7 @@ function bindEvents() {
         body: JSON.stringify({ password: pwd }),
       });
       state.csrfToken = res.csrf_token || '';
+      setSshLink(res.ssh_url || '');
       $('login-password').value = '';
       showApp();
       await loadOverview();
@@ -724,14 +737,15 @@ function bindEvents() {
   $('btn-logout').addEventListener('click', async () => {
     await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     state.csrfToken = '';
+    setSshLink('');
     showLogin();
   });
 
   $('btn-refresh').addEventListener('click', () => refreshActiveTab());
 
-  document.querySelectorAll('.tab').forEach((btn) => {
+  document.querySelectorAll('.tab[data-tab]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab[data-tab]').forEach((b) => b.classList.remove('active'));
       document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
       btn.classList.add('active');
       state.activeTab = btn.dataset.tab;
@@ -817,6 +831,7 @@ async function boot() {
     const status = await apiFetch('/api/auth/status');
     if (status.authenticated) {
       state.csrfToken = status.csrf_token || '';
+      setSshLink(status.ssh_url || '');
       showApp();
       await loadOverview();
     } else {

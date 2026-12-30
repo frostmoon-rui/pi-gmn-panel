@@ -8,11 +8,13 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -96,6 +98,18 @@ def _is_https_request(request: web.Request) -> bool:
     return (request.remote in {'127.0.0.1', '::1'}) and proto == 'https'
 
 
+def _safe_https_url(raw: str | None) -> str:
+    value = (raw or '').strip()
+    if not value or len(value) > 256 or re.search(r'[\s\\"\'<>]', value):
+        return ''
+    parts = urlsplit(value)
+    if parts.scheme != 'https' or not parts.hostname or parts.username is not None or parts.password is not None:
+        return ''
+    if not re.fullmatch(r'[a-z0-9.-]+', parts.hostname, re.IGNORECASE):
+        return ''
+    return value
+
+
 def create_app(
     *,
     password: str | None = None,
@@ -111,6 +125,7 @@ def create_app(
     limiter = LoginRateLimiter()
     resolved_bot_dir = bot_dir or collectors.BOT_DIR
     qq_mgr = qr_manager or QQMusicQRManager()
+    ssh_url = _safe_https_url(os.environ.get('GMN_PANEL_SSH_URL', ''))
 
     def _auth_context(request: web.Request) -> tuple[bool, str | None, bool]:
         """Returns (authenticated, csrf_token, is_bearer)."""
@@ -175,6 +190,8 @@ def create_app(
         body: dict[str, Any] = {'authenticated': authed}
         if authed and csrf_token:
             body['csrf_token'] = csrf_token
+        if authed and ssh_url:
+            body['ssh_url'] = ssh_url
         return web.json_response(body)
 
     async def auth_login(request: web.Request) -> web.Response:
@@ -194,7 +211,10 @@ def create_app(
             return web.json_response({'error': 'invalid_password', 'message': 'Invalid panel password'}, status=401)
         limiter.reset(ip)
         cookie_val, csrf = signer.create()
-        resp = web.json_response({'ok': True, 'csrf_token': csrf})
+        body: dict[str, Any] = {'ok': True, 'csrf_token': csrf}
+        if ssh_url:
+            body['ssh_url'] = ssh_url
+        resp = web.json_response(body)
         resp.set_cookie(
             SESSION_COOKIE,
             cookie_val,
