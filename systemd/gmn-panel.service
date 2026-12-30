@@ -1,0 +1,25 @@
+[Unit]
+Description=GMN Bot Standalone Web Management Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gmn
+Group=gmn
+WorkingDirectory=/opt/homelab/gmn_panel
+EnvironmentFile=/etc/gmn-panel.env
+ExecStart=/opt/homelab/gmn-venv/bin/python /opt/homelab/gmn_panel/server.py
+Restart=on-failure
+RestartSec=5
+
+# Basic process hardening (grant journald / docker / restart scope separately via polkit or dedicated groups if needed)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/opt/homelab/gmn_bot /opt/homelab/homeassistant
+ReadWritePaths=/opt/homelab/gmn_bot/qqmusic-profile
+
+[Install]
+WantedBy=multi-user.target

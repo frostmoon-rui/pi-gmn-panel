@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GMN Bot Management Panel</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="login-view" class="login-shell hidden">
+    <div class="login-card">
+      <div class="brand-mark">🐾</div>
+      <h1>GMN Bot Management Panel</h1>
+      <p class="muted">Raspberry Pi runtime monitor · Autonomy engine · Headless QQ Music login</p>
+      <form id="login-form" autocomplete="off">
+        <label for="login-password">Panel password</label>
+        <input id="login-password" type="password" placeholder="Enter management password" required autofocus>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-full">Sign in</button>
+        <div id="login-error" class="alert alert-danger hidden"></div>
+      </form>
+      <p class="hint">The password is stored on the host in <code>/etc/gmn-panel.env</code> (loopback / Cloudflare Access or trusted LAN only; all SQLite queries are read-only).</p>
+    </div>
+  </div>
+
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-dot">🐾</span>
+        <div>
+          <div class="topbar-title">GMN Bot Management Panel</div>
+          <div id="topbar-sub" class="topbar-sub">Raspberry Pi live status</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="last-updated" class="pill pill-muted">Waiting</span>
+        <button id="btn-refresh" class="btn btn-ghost">Refresh</button>
+        <button id="btn-logout" class="btn btn-ghost">Sign out</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview">Overview</button>
+      <button class="tab" data-tab="qqmusic">QQ Music Login</button>
+      <button class="tab" data-tab="autonomy">Autonomy &amp; Models</button>
+      <button class="tab" data-tab="logs">Live Logs</button>
+      <button class="tab" data-tab="config">Config &amp; Lists</button>
+    </nav>
+
+    <main class="main-content">
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- Tab 1: Overview -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="kpi-grid" id="overview-kpis"></div>
+
+        <div class="grid-2">
+          <section class="card">
+            <div class="card-head">
+              <h2>Host Resources &amp; Network</h2>
+              <span id="host-time" class="muted mono"></span>
+            </div>
+            <div id="host-meters" class="meters"></div>
+            <div class="divider"></div>
+            <h3>Wi-Fi &amp; Autoconnect Priority</h3>
+            <div id="network-info"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>QQ Status, Backups &amp; Daily Report</h2>
+              <span id="napcat-badge" class="pill">Checking</span>
+            </div>
+            <div id="bot-highlights" class="kv-list"></div>
+          </section>
+        </div>
+
+        <div class="grid-2">
+          <section class="card">
+            <div class="card-head">
+              <h2>Systemd Services</h2>
+              <span class="muted">Restarts restricted to allowlisted core units</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Service</th><th>State</th><th>Memory</th><th>Action</th></tr>
+                </thead>
+                <tbody id="services-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Docker Containers</h2>
+              <span class="muted">Read-only view</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Container</th><th>State</th><th>Status</th></tr>
+                </thead>
+                <tbody id="docker-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- Tab 2: QQ Music -->
+      <section id="tab-qqmusic" class="tab-panel">
+        <div class="grid-2">
+          <section class="card">
+            <div class="card-head">
+              <h2>QQ Music Linux Profile</h2>
+              <span id="qq-status-badge" class="pill">Checking</span>
+            </div>
+            <div id="qq-meta-list" class="kv-list"></div>
+            <div class="btn-row">
+              <button id="btn-qq-check" class="btn btn-secondary">Verify Login Live</button>
+              <button id="btn-qq-start-qq" class="btn btn-primary">QQ QR Sign-In</button>
+              <button id="btn-qq-start-wx" class="btn btn-accent">WeChat QR Sign-In</button>
+              <button id="btn-qq-stop" class="btn btn-danger hidden">Cancel QR</button>
+            </div>
+            <div id="qq-check-result" class="notice hidden"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Official QR Sign-In Window</h2>
+              <span id="qq-qr-timer" class="pill pill-muted">Idle</span>
+            </div>
+            <div class="qr-stage">
+              <div id="qq-qr-placeholder" class="qr-placeholder">
+                <p>Click <strong>QQ QR Sign-In</strong> or <strong>WeChat QR Sign-In</strong> on the left to launch headless Chromium on the host and stream the official QQ Music login modal.</p>
+                <p class="muted">Once scanned, cookies persist locally inside the Linux profile and the browser exits immediately to reclaim memory. No third-party relay is used.</p>
+              </div>
+              <img id="qq-qr-img" class="qr-image hidden" alt="Official QQ Music login QR code">
+              <div id="qq-qr-status-msg" class="qr-status-msg"></div>
+            </div>
+            <div id="qq-qr-switch-row" class="btn-row hidden">
+              <button id="btn-qr-to-qq" class="btn btn-ghost">Switch to QQ</button>
+              <button id="btn-qr-to-wx" class="btn btn-ghost">Switch to WeChat</button>
+            </div>
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Compliance &amp; Scope</h2>
+          </div>
+          <p class="muted">This workflow only signs in with your own authorized QQ Music account for standard playback and preview inspection (VIP previews remain labeled; DRM or encrypted streams are never bypassed).</p>
+        </section>
+      </section>
+
+      <!-- Tab 3: Autonomy & AI -->
+      <section id="tab-autonomy" class="tab-panel">
+        <div class="kpi-grid" id="autonomy-kpis"></div>
+
+        <div class="grid-2">
+          <section class="card">
+            <div class="card-head">
+              <h2>Daily AI Point Usage</h2>
+              <span id="usage-budget-pill" class="pill pill-muted"></span>
+            </div>
+            <div id="usage-chart" class="chart-box"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Autonomy Desire Pool</h2>
+              <span id="autonomy-version-pill" class="pill pill-muted"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Topic</th><th>Source</th><th>Tier</th><th>Recorded</th></tr>
+                </thead>
+                <tbody id="desires-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+
+        <div class="grid-2">
+          <section class="card">
+            <div class="card-head">
+              <h2>Recent Hourly Model Calls</h2>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Hour</th><th>Purpose</th><th>Model</th><th>Points</th><th>Tokens (in/out)</th></tr>
+                </thead>
+                <tbody id="hourly-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Recent Social Reviews</h2>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Context</th><th>Target</th><th>Turns</th><th>Engagement</th><th>Time</th></tr>
+                </thead>
+                <tbody id="reviews-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- Tab 4: Logs -->
+      <section id="tab-logs" class="tab-panel">
+        <section class="card">
+          <div class="card-head wrap">
+            <h2>Live Service Logs (Auto-Redacted)</h2>
+            <div class="log-controls">
+              <select id="log-unit">
+                <option value="gmn-bot">gmn-bot (Bot Core)</option>
+                <option value="gmn-proxy">gmn-proxy (Proxy)</option>
+                <option value="xiaoai-gemini">xiaoai-gemini (XiaoAi -&gt; Gemini)</option>
+                <option value="gmn-napcat">gmn-napcat (NapCat)</option>
+                <option value="gmn-dress">gmn-dress (Dress Auto-Submit)</option>
+                <option value="cloudflared">cloudflared (Tunnel)</option>
+                <option value="gmn-panel">gmn-panel (Web Panel)</option>
+              </select>
+              <select id="log-lines">
+                <option value="80">Last 80 lines</option>
+                <option value="150" selected>Last 150 lines</option>
+                <option value="300">Last 300 lines</option>
+              </select>
+              <input id="log-query" type="search" placeholder="Filter keyword...">
+              <button id="btn-log-load" class="btn btn-primary">Reload Logs</button>
+            </div>
+          </div>
+          <pre id="log-output" class="log-pre">Loading...</pre>
+        </section>
+      </section>
+
+      <!-- Tab 5: Config -->
+      <section id="tab-config" class="tab-panel">
+        <div class="grid-2">
+          <section class="card">
+            <div class="card-head">
+              <h2>Core Settings (Secrets Redacted)</h2>
+              <span id="config-meta-pill" class="pill pill-muted"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Key</th><th>Value</th></tr>
+                </thead>
+                <tbody id="settings-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Access Lists, Triggers &amp; Schedules</h2>
+            </div>
+            <div id="lists-summary"></div>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Confirmation Modal -->
+  <div id="confirm-modal" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3 id="confirm-title">Confirm Action</h3>
+      <p id="confirm-desc" class="muted"></p>
+      <div class="btn-row end">
+        <button id="confirm-cancel" class="btn btn-ghost">Cancel</button>
+        <button id="confirm-ok" class="btn btn-danger">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

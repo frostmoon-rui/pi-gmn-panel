@@ -1,0 +1,4 @@
+aiohttp>=3.10,<4
+websockets>=13,<16
+# Optional: install only if you use the headless QQ Music QR sign-in workflow
+# playwright>=1.48,<2

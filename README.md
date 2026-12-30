@@ -1,0 +1,50 @@
+# Pi GMN Panel
+
+Standalone `aiohttp` operations dashboard and headless QQ Music QR sign-in service for a Raspberry Pi CM4 running [GMN Bot](https://github.com/frostmoon-rui/gmn_bot).
+
+- **Documentation & notes:** [frostmoonrui.com/en/notes/pi-gmn-panel/](https://frostmoonrui.com/en/notes/pi-gmn-panel/)
+- **Companion clients:** [gmn_bot_apps](https://github.com/frostmoon-rui/gmn_bot_apps) (Desktop Electron, Android APK, and single-file HTML launcher)
+- **Host deployment hub:** [raspberry-pi-linux](https://github.com/frostmoon-rui/raspberry-pi-linux)
+
+![Pi GMN Panel architecture](docs/architecture.svg)
+
+## Features
+
+- **Read-only host & bot overview**: CPU load/temperature, memory/swap/disk meters, NetworkManager Wi-Fi priority, systemd service state, Docker containers, NapCat OneBot online status, food atlas probe, Home Assistant DNS/entity health, album backup status, and nightly report state.
+- **Read-only SQLite WAL snapshots**: Inspects `autonomy.local.sqlite3`, `auto_evolution.local.sqlite3`, `paid_gemini_usage.sqlite3`, `vision_cache.sqlite3`, and `stickers/index.sqlite3` with `mode=ro` and `PRAGMA query_only = ON`, falling back to temporary snapshot copies when the bot directory is mounted read-only.
+- **Auto-redacted logs & settings**: Reads `journalctl` for 7 allowlisted units and masks API keys (`AIza*`, `sk-*`, GitHub PATs, `Bearer` tokens, cookie values, and secret setting keys) before returning responses.
+- **Scoped service restarts**: Restricts panel-triggered restarts to `gmn-bot.service` and `gmn-proxy.service` behind CSRF verification and an explicit confirmation dialog.
+- **On-demand headless QQ Music QR login**: Launches a time-boxed (180 s) headless Chromium session using `gmn_bot`'s `music_capture` module and `fcntl` profile lock, streams the official login modal PNG (QQ or WeChat tab), persists cookies to the host profile (`chmod 700`), and exits immediately to free RAM.
+- **Defense in depth**: HMAC-SHA256 signed `HttpOnly` + `SameSite=Strict` cookies (`Secure` when behind HTTPS / `X-Forwarded-Proto: https`), CSRF tokens on state-changing requests, per-IP sign-in rate limiting (8 failures / 5 minutes), strict CSP, `X-Frame-Options: DENY`, and `Cache-Control: no-store` on API routes.
+
+## Quick start
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+cp gmn-panel.env.example /etc/gmn-panel.env
+chmod 600 /etc/gmn-panel.env
+# Edit /etc/gmn-panel.env and set GMN_PANEL_PASSWORD and GMN_PANEL_SECRET
+
+set -a && . /etc/gmn-panel.env && set +a
+.venv/bin/python server.py
+```
+
+By default, `server.py` binds to `127.0.0.1:8790`. Publish remotely through a **Cloudflare Tunnel** protected by **Cloudflare Access** (Zero Trust) rather than exposing port `8790` directly to the public internet.
+
+## Systemd deployment
+
+A hardened template is included at [`systemd/gmn-panel.service`](systemd/gmn-panel.service) using a dedicated `gmn` service account and `EnvironmentFile=/etc/gmn-panel.env`. Adjust `User`/`Group`, polkit restart permissions, and optional `docker` / `systemd-journal` group membership to match your host policy.
+
+## Verification
+
+```sh
+python3 -m unittest discover -s tests -q
+node --check static/app.js
+sha256sum -c SHA256SUMS.txt
+```
+
+## Privacy & scope
+
+This public repository contains zero credentials, private account numbers, LAN addresses, or runtime databases. The optional `ALBUM_BACKUP_GROUP_ID` / `GMN_ALBUM_GROUP_ID` setting defaults to empty and validates against strict path-safe characters.

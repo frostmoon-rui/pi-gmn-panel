@@ -1,0 +1,738 @@
+'use strict';
+
+const state = {
+  csrfToken: '',
+  activeTab: 'overview',
+  qrPollTimer: null,
+  lastQrUpdatedAt: 0,
+  confirmAction: null,
+};
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'className') node.className = v;
+    else if (k === 'text') node.textContent = v;
+    else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+  }
+  for (const child of Array.isArray(children) ? children : [children]) {
+    if (child === null || child === undefined) continue;
+    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function showToast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => t.classList.add('hidden'), 3600);
+}
+
+function fmtBytes(n) {
+  if (!n && n !== 0) return '-';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let val = Number(n);
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
+}
+
+function fmtUptime(sec) {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return d > 0 ? `${d}d ${h}h ${m}m` : `${h}h ${m}m`;
+}
+
+async function apiFetch(url, options = {}) {
+  const headers = Object.assign({ Accept: 'application/json' }, options.headers || {});
+  if (options.method && options.method !== 'GET' && state.csrfToken) {
+    headers['X-CSRF-Token'] = state.csrfToken;
+  }
+  const resp = await fetch(url, Object.assign({}, options, { headers, credentials: 'same-origin' }));
+  if (resp.status === 401 && url !== '/api/auth/login') {
+    showLogin();
+    throw new Error('unauthorized');
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.message || data.error || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+function showLogin() {
+  stopQrPolling();
+  $('app-view').classList.add('hidden');
+  $('login-view').classList.remove('hidden');
+}
+
+function showApp() {
+  $('login-view').classList.add('hidden');
+  $('app-view').classList.remove('hidden');
+}
+
+function openConfirm(title, desc, fn) {
+  $('confirm-title').textContent = title;
+  $('confirm-desc').textContent = desc;
+  state.confirmAction = fn;
+  $('confirm-modal').classList.remove('hidden');
+}
+
+function closeConfirm() {
+  $('confirm-modal').classList.add('hidden');
+  state.confirmAction = null;
+}
+
+/* ---------- Render Overview ---------- */
+function renderOverview(data) {
+  const { host, network, services, docker, napcat, food_map, backup_report, qqmusic, home_assistant } = data;
+  $('topbar-sub').textContent = `${host.hostname} · ${network.ip || 'Unknown IP'} · Up ${fmtUptime(host.uptime_seconds)}`;
+  $('host-time').textContent = host.server_time;
+  $('last-updated').textContent = `Updated ${host.server_time.slice(11)}`;
+
+  const botSvc = services.find((s) => s.unit === 'gmn-bot.service');
+  const kpis = [
+    {
+      label: 'GMN Bot Core',
+      val: botSvc && botSvc.active_state === 'active' ? 'Running' : (botSvc ? botSvc.active_state : 'Unknown'),
+      sub: botSvc && botSvc.memory_bytes ? `Mem ${fmtBytes(botSvc.memory_bytes)} · PID ${botSvc.pid || '-'}` : '-',
+      cls: botSvc && botSvc.active_state === 'active' ? 'pill-ok' : 'pill-bad',
+    },
+    {
+      label: 'QQ Connection',
+      val: napcat.online ? 'Online' : 'Offline',
+      sub: napcat.user_id ? `${napcat.nickname || 'GMN Bot'} (${napcat.user_id})` : (napcat.error || 'Disconnected'),
+      cls: napcat.online ? 'pill-ok' : 'pill-bad',
+    },
+    {
+      label: 'Host Memory',
+      val: `${host.memory.used_pct}%`,
+      sub: `${fmtBytes(host.memory.used_bytes)} / ${fmtBytes(host.memory.total_bytes)}`,
+      cls: host.memory.used_pct > 85 ? 'pill-bad' : host.memory.used_pct > 70 ? 'pill-warn' : 'pill-ok',
+    },
+    {
+      label: 'QQ Music Profile',
+      val: qqmusic.cookie_valid ? 'Ready' : qqmusic.profile_initialized ? 'Needs Check' : 'Not Signed In',
+      sub: qqmusic.cookie_remaining_hours ? `~${qqmusic.cookie_remaining_hours}h remaining` : 'Open QQ Music Login tab to scan',
+      cls: qqmusic.cookie_valid ? 'pill-ok' : 'pill-warn',
+    },
+  ];
+  const kpiWrap = $('overview-kpis');
+  kpiWrap.textContent = '';
+  for (const item of kpis) {
+    kpiWrap.appendChild(
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-label', text: item.label }),
+        el('div', { className: 'kpi-val' }, [el('span', { className: `pill ${item.cls}`, text: item.val })]),
+        el('div', { className: 'kpi-sub', text: item.sub }),
+      ])
+    );
+  }
+
+  // Meters
+  const meters = $('host-meters');
+  meters.textContent = '';
+  const meterItems = [
+    { label: `Memory (${fmtBytes(host.memory.used_bytes)} / ${fmtBytes(host.memory.total_bytes)})`, pct: host.memory.used_pct },
+    { label: `Swap (${fmtBytes(host.swap.used_bytes)} / ${fmtBytes(host.swap.total_bytes)})`, pct: host.swap.used_pct },
+    { label: `Disk / (${fmtBytes(host.disk.used_bytes)} / ${fmtBytes(host.disk.total_bytes)}, ${fmtBytes(host.disk.free_bytes)} free)`, pct: host.disk.used_pct },
+  ];
+  for (const m of meterItems) {
+    const fillCls = m.pct >= 85 ? 'meter-fill bad' : m.pct >= 70 ? 'meter-fill warn' : 'meter-fill';
+    meters.appendChild(
+      el('div', { className: 'meter-row' }, [
+        el('div', { className: 'meter-top' }, [
+          el('span', { text: m.label }),
+          el('span', { className: 'mono', text: `${m.pct}%` }),
+        ]),
+        el('div', { className: 'meter-bar' }, [
+          el('div', { className: fillCls, style: `width:${Math.min(100, Math.max(0, m.pct))}%` }),
+        ]),
+      ])
+    );
+  }
+  meters.appendChild(
+    el('div', { className: 'kv-item' }, [
+      el('span', { className: 'kv-key', text: 'CPU Load / Temp' }),
+      el('span', { className: 'kv-val mono', text: `${host.load.join(' / ')} (${host.cpu_count} cores) · ${host.temp_c !== null ? host.temp_c + ' °C' : '-'}` }),
+    ])
+  );
+
+  // Network
+  const netBox = $('network-info');
+  netBox.textContent = '';
+  const wifi = network.active_wifi;
+  netBox.appendChild(
+    el('div', { className: 'kv-list' }, [
+      el('div', { className: 'kv-item' }, [
+        el('span', { className: 'kv-key', text: 'Active Wi-Fi' }),
+        el('span', { className: 'kv-val', text: wifi ? `${wifi.ssid} (${wifi.freq}, signal ${wifi.signal}%)` : 'No active Wi-Fi detected' }),
+      ]),
+      el('div', { className: 'kv-item' }, [
+        el('span', { className: 'kv-key', text: 'Saved Priority' }),
+        el('span', {
+          className: 'kv-val',
+          text: network.saved_wifi.map((w) => `${w.name}(P${w.priority}${w.active ? '·active' : ''})`).join(' / ') || '-',
+        }),
+      ]),
+    ])
+  );
+
+  // Highlights
+  const nb = $('napcat-badge');
+  nb.textContent = napcat.online ? 'QQ Online' : 'QQ Offline';
+  nb.className = `pill ${napcat.online ? 'pill-ok' : 'pill-bad'}`;
+
+  const hl = $('bot-highlights');
+  hl.textContent = '';
+  const b = backup_report.album_backup;
+  const r = backup_report.daily_report;
+  const rows = [
+    ['Bot QQ Account', napcat.user_id ? `${napcat.user_id} (${napcat.nickname || '-'})` : '-'],
+    [
+      'Album Backup',
+      b ? `${b.date} · ${b.albums} albums / ${b.existing} saved / ${b.failed} failed` : 'No backup record',
+    ],
+    [
+      'Nightly Report',
+      r ? `Last sent ${r.last_sent_day} (${(r.sent_at || '').slice(0, 19).replace('T', ' ')})` : 'No report record',
+    ],
+    [
+      'Food Atlas Service',
+      food_map.available ? `Healthy · ${food_map.total} entries (${food_map.cities} cities)` : `Unavailable (${food_map.error || '-'})`,
+    ],
+    [
+      'Food Sources',
+      food_map.by_source
+        ? Object.entries(food_map.by_source).map(([k, v]) => `${k}: ${v}`).join(' / ')
+        : '-',
+    ],
+    [
+      'Home Assistant / Xiaomi',
+      home_assistant
+        ? `${home_assistant.http_ok ? 'Web OK' : 'Web Down'} · DNS ${home_assistant.dns_in_sync === true ? 'In Sync' : home_assistant.dns_in_sync === false ? 'Out of Sync' : 'Unknown'} · Exposed ${home_assistant.exposed_entities} · Recent Xiaomi Errors ${home_assistant.xiaomi_recent_errors}`
+        : '-',
+    ],
+  ];
+  for (const [k, v] of rows) {
+    hl.appendChild(
+      el('div', { className: 'kv-item' }, [
+        el('span', { className: 'kv-key', text: k }),
+        el('span', { className: 'kv-val', text: v }),
+      ])
+    );
+  }
+
+  // Services table
+  const stbody = $('services-tbody');
+  stbody.textContent = '';
+  for (const s of services) {
+    const ok = s.active_state === 'active';
+    const actionCell = el('td');
+    if (s.restartable) {
+      actionCell.appendChild(
+        el('button', {
+          className: 'btn btn-ghost btn-sm',
+          text: 'Restart',
+          onClick: () =>
+            openConfirm(`Restart ${s.label}?`, `Restart ${s.unit}? The service will briefly pause for a few seconds.`, async () => {
+              try {
+                const res = await apiFetch(`/api/services/${encodeURIComponent(s.unit)}/restart`, { method: 'POST' });
+                showToast(res.message || `Restarted ${s.unit}`);
+                await loadOverview();
+              } catch (err) {
+                showToast(`Restart failed: ${err.message}`);
+              }
+            }),
+        })
+      );
+    } else {
+      actionCell.appendChild(el('span', { className: 'muted', text: 'Read-only' }));
+    }
+    stbody.appendChild(
+      el('tr', {}, [
+        el('td', {}, [el('div', { text: s.label }), el('div', { className: 'muted mono', text: s.unit })]),
+        el('td', {}, [el('span', { className: `pill ${ok ? 'pill-ok' : 'pill-bad'}`, text: `${s.active_state}/${s.sub_state}` })]),
+        el('td', { className: 'mono', text: s.memory_bytes ? fmtBytes(s.memory_bytes) : '-' }),
+        actionCell,
+      ])
+    );
+  }
+
+  // Docker table
+  const dtbody = $('docker-tbody');
+  dtbody.textContent = '';
+  if (!docker.length) {
+    dtbody.appendChild(el('tr', {}, [el('td', { colspan: '3', className: 'muted', text: 'No containers found or docker unavailable' })]));
+  } else {
+    for (const c of docker) {
+      const ok = c.state === 'running';
+      dtbody.appendChild(
+        el('tr', {}, [
+          el('td', {}, [el('div', { text: c.name }), el('div', { className: 'muted mono', text: c.image })]),
+          el('td', {}, [el('span', { className: `pill ${ok ? 'pill-ok' : 'pill-bad'}`, text: c.state })]),
+          el('td', { text: c.status }),
+        ])
+      );
+    }
+  }
+}
+
+/* ---------- Render QQ Music ---------- */
+function renderQQStatus(q) {
+  const badge = $('qq-status-badge');
+  const qr = q.qr_session || {};
+  if (q.last_check && q.last_check.status === 'signed_in') {
+    badge.textContent = 'Signed In (Verified)';
+    badge.className = 'pill pill-ok';
+  } else if (q.cookie_valid) {
+    badge.textContent = 'Cookie Valid';
+    badge.className = 'pill pill-ok';
+  } else if (q.profile_initialized) {
+    badge.textContent = 'Sign-In Required / Expired';
+    badge.className = 'pill pill-warn';
+  } else {
+    badge.textContent = 'Not Signed In';
+    badge.className = 'pill pill-bad';
+  }
+
+  const list = $('qq-meta-list');
+  list.textContent = '';
+  const items = [
+    ['Bot Browser Capture Flag', q.capture_enabled ? 'Enabled (true)' : 'Disabled (false)'],
+    ['Linux Profile Directory', q.profile_dir || 'Not resolved'],
+    ['Profile Status', q.profile_initialized ? 'Initialized (cookies persisted)' : 'Not initialized (created on QR sign-in)'],
+    ['Headless Browser Engine', q.browser_ready ? 'Ready (chromium / headless-shell)' : 'Not found'],
+    ['Estimated Cookie Expiry', q.cookie_expiry ? `${q.cookie_expiry} (${q.cookie_remaining_hours}h left)` : 'No active session cookie'],
+    [
+      'Last Live Check',
+      q.last_check && q.last_check.status ? `${q.last_check.status} (${q.last_check.checked_at || '-'})` : 'Never checked',
+    ],
+  ];
+  for (const [k, v] of items) {
+    list.appendChild(
+      el('div', { className: 'kv-item' }, [
+        el('span', { className: 'kv-key', text: k }),
+        el('span', { className: 'kv-val mono', text: v }),
+      ])
+    );
+  }
+
+  // QR session UI
+  const timerPill = $('qq-qr-timer');
+  const stopBtn = $('btn-qq-stop');
+  const switchRow = $('qq-qr-switch-row');
+  const img = $('qq-qr-img');
+  const ph = $('qq-qr-placeholder');
+  const msg = $('qq-qr-status-msg');
+  msg.textContent = qr.message || '';
+
+  if (qr.active) {
+    stopBtn.classList.remove('hidden');
+    switchRow.classList.remove('hidden');
+    timerPill.textContent = `Waiting for scan · ${qr.remaining_seconds}s left`;
+    timerPill.className = 'pill pill-warn';
+    if (qr.has_qr) {
+      ph.classList.add('hidden');
+      img.classList.remove('hidden');
+      if (qr.qr_updated_at !== state.lastQrUpdatedAt) {
+        state.lastQrUpdatedAt = qr.qr_updated_at;
+        img.src = `/api/qqmusic/qr/image?t=${Date.now()}`;
+      }
+    } else {
+      ph.classList.remove('hidden');
+      img.classList.add('hidden');
+    }
+    startQrPolling();
+  } else {
+    stopBtn.classList.add('hidden');
+    switchRow.classList.add('hidden');
+    img.classList.add('hidden');
+    ph.classList.remove('hidden');
+    if (qr.state === 'signed_in') {
+      timerPill.textContent = 'Signed In';
+      timerPill.className = 'pill pill-ok';
+    } else if (qr.state === 'error' || qr.state === 'timeout') {
+      timerPill.textContent = qr.state === 'timeout' ? 'Timed Out' : 'Error';
+      timerPill.className = 'pill pill-bad';
+    } else {
+      timerPill.textContent = 'Idle';
+      timerPill.className = 'pill pill-muted';
+    }
+    stopQrPolling();
+  }
+}
+
+function startQrPolling() {
+  if (state.qrPollTimer) return;
+  state.qrPollTimer = setInterval(async () => {
+    try {
+      const q = await apiFetch('/api/qqmusic/status');
+      renderQQStatus(q);
+    } catch (_) {
+      stopQrPolling();
+    }
+  }, 1800);
+}
+
+function stopQrPolling() {
+  if (state.qrPollTimer) {
+    clearInterval(state.qrPollTimer);
+    state.qrPollTimer = null;
+  }
+}
+
+/* ---------- Render Autonomy & Usage ---------- */
+function renderAutonomy(data) {
+  const { autonomy, usage, media } = data;
+  const c = autonomy.counts || {};
+  $('autonomy-version-pill').textContent = `gmn-autonomy v${autonomy.version}`;
+  $('usage-budget-pill').textContent = `Daily budget: ${usage.daily_budget_points} pts`;
+
+  const kpis = [
+    ['Long-term Memories', c.memories ?? 0, `v3 memories: ${c.social_memories_v3 ?? 0}`],
+    ['Social Reviews', c.social_reviews ?? 0, `Profiles: ${c.social_profiles ?? 0}`],
+    ['Autonomy Desires', c.autonomy_desires ?? 0, `Outreach outcomes: ${c.social_outreach_outcomes ?? 0}`],
+    ['Vision Cache / Stickers', `${media.vision_cache_rows ?? 0}`, `Stickers: ${(media.stickers && media.stickers.stickers) ?? 0}`],
+  ];
+  const wrap = $('autonomy-kpis');
+  wrap.textContent = '';
+  for (const [label, val, sub] of kpis) {
+    wrap.appendChild(
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-label', text: label }),
+        el('div', { className: 'kpi-val mono', text: String(val) }),
+        el('div', { className: 'kpi-sub', text: sub }),
+      ])
+    );
+  }
+
+  // Daily usage SVG bar chart (only top-level day rows without /vision suffix)
+  const chartBox = $('usage-chart');
+  chartBox.textContent = '';
+  const days = (usage.daily || []).filter((d) => !d.day.includes('/')).slice(0, 12).reverse();
+  if (!days.length) {
+    chartBox.appendChild(el('span', { className: 'muted', text: 'No usage telemetry recorded yet' }));
+  } else {
+    const maxVal = Math.max(usage.daily_budget_points || 10, ...days.map((d) => d.points), 1);
+    const w = 540;
+    const h = 190;
+    const padL = 28;
+    const padB = 28;
+    const padT = 18;
+    const bw = Math.floor((w - padL - 10) / days.length);
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    svg.setAttribute('width', '100%');
+    svg.setAttribute('height', '190');
+
+    days.forEach((d, idx) => {
+      const barH = Math.max(3, Math.round(((h - padB - padT) * d.points) / maxVal));
+      const x = padL + idx * bw + 6;
+      const y = h - padB - barH;
+      const rect = document.createElementNS(svgNS, 'rect');
+      rect.setAttribute('x', String(x));
+      rect.setAttribute('y', String(y));
+      rect.setAttribute('width', String(Math.max(12, bw - 12)));
+      rect.setAttribute('height', String(barH));
+      rect.setAttribute('rx', '4');
+      rect.setAttribute('fill', '#4f8cff');
+      svg.appendChild(rect);
+
+      const valTxt = document.createElementNS(svgNS, 'text');
+      valTxt.setAttribute('x', String(x + Math.max(12, bw - 12) / 2));
+      valTxt.setAttribute('y', String(y - 4));
+      valTxt.setAttribute('text-anchor', 'middle');
+      valTxt.setAttribute('fill', '#cbd5e1');
+      valTxt.setAttribute('font-size', '10');
+      valTxt.textContent = String(d.points);
+      svg.appendChild(valTxt);
+
+      const dayTxt = document.createElementNS(svgNS, 'text');
+      dayTxt.setAttribute('x', String(x + Math.max(12, bw - 12) / 2));
+      dayTxt.setAttribute('y', String(h - 8));
+      dayTxt.setAttribute('text-anchor', 'middle');
+      dayTxt.setAttribute('fill', '#8ea0be');
+      dayTxt.setAttribute('font-size', '10');
+      dayTxt.textContent = d.day.slice(5);
+      svg.appendChild(dayTxt);
+    });
+    chartBox.appendChild(svg);
+  }
+
+  // Desires
+  const dt = $('desires-tbody');
+  dt.textContent = '';
+  for (const item of autonomy.desires || []) {
+    dt.appendChild(
+      el('tr', {}, [
+        el('td', { className: 'mono', text: item.topic }),
+        el('td', { text: `${item.source}/${item.kind}` }),
+        el('td', { text: item.tier }),
+        el('td', { className: 'mono', text: item.at || '-' }),
+      ])
+    );
+  }
+  if (!dt.childElementCount) {
+    dt.appendChild(el('tr', {}, [el('td', { colspan: '4', className: 'muted', text: 'No desire records' })]));
+  }
+
+  // Hourly usage
+  const ht = $('hourly-tbody');
+  ht.textContent = '';
+  for (const row of usage.hourly || []) {
+    ht.appendChild(
+      el('tr', {}, [
+        el('td', { className: 'mono', text: row.hour }),
+        el('td', { text: row.purpose }),
+        el('td', { className: 'mono', text: row.model }),
+        el('td', { className: 'mono', text: String(row.points) }),
+        el('td', { className: 'mono', text: `${row.input_tokens}/${row.output_tokens}` }),
+      ])
+    );
+  }
+
+  // Reviews
+  const rt = $('reviews-tbody');
+  rt.textContent = '';
+  for (const row of autonomy.recent_reviews || []) {
+    rt.appendChild(
+      el('tr', {}, [
+        el('td', { text: row.kind }),
+        el('td', { className: 'mono', text: String(row.owner) }),
+        el('td', { className: 'mono', text: String(row.turns) }),
+        el('td', { text: row.engagement }),
+        el('td', { className: 'mono', text: row.at || '-' }),
+      ])
+    );
+  }
+}
+
+/* ---------- Render Config ---------- */
+function renderConfig(data) {
+  $('config-meta-pill').textContent = `Provider: ${(data.model_mode && data.model_mode.provider) || '-'} · Language: ${(data.language && data.language.language) || '-'}`;
+  const st = $('settings-tbody');
+  st.textContent = '';
+  for (const item of data.settings || []) {
+    const valStr = typeof item.value === 'object' ? JSON.stringify(item.value) : String(item.value);
+    st.appendChild(
+      el('tr', {}, [
+        el('td', { className: 'mono', text: item.key }),
+        el('td', { className: item.redacted ? 'muted' : 'mono', text: valStr }),
+      ])
+    );
+  }
+
+  const box = $('lists-summary');
+  box.textContent = '';
+  const sections = [
+    ['Superadmins', Object.entries(data.admins || {}).map(([k, v]) => `${v.name || k} (${k})`)],
+    [`Whitelist (${(data.whitelist || []).length})`, (data.whitelist || []).map(String)],
+    [`Blacklist (${(data.blacklist || []).length})`, (data.blacklist || []).map(String)],
+    [`Triggers (${(data.triggers || []).length})`, data.triggers || []],
+    [`Schedules (${(data.schedule || []).length})`, (data.schedule || []).map((s) => `${s.date} · ${s.user}: ${s.event}`)],
+    [`Reminders (${(data.reminders || []).length})`, (data.reminders || []).map((r) => `${r.due || '-'} [${r.status}] ${r.content}`)],
+  ];
+  for (const [title, tags] of sections) {
+    box.appendChild(el('h3', { text: title }));
+    const tl = el('div', { className: 'tag-list' });
+    if (!tags.length) tl.appendChild(el('span', { className: 'muted', text: 'None' }));
+    for (const t of tags) tl.appendChild(el('span', { className: 'tag', text: t }));
+    box.appendChild(tl);
+  }
+  box.appendChild(
+    el('p', { className: 'muted', style: 'margin-top:14px', text: `Region bindings: ${data.regions_count} · People memory profiles: ${data.people_count}` })
+  );
+}
+
+/* ---------- Data loaders ---------- */
+async function loadOverview() {
+  const data = await apiFetch('/api/overview');
+  renderOverview(data);
+  if (data.qqmusic) renderQQStatus(data.qqmusic);
+}
+
+async function loadQQMusic() {
+  const data = await apiFetch('/api/qqmusic/status');
+  renderQQStatus(data);
+}
+
+async function loadAutonomy() {
+  const data = await apiFetch('/api/autonomy');
+  renderAutonomy(data);
+}
+
+async function loadLogs() {
+  const unit = $('log-unit').value;
+  const lines = $('log-lines').value;
+  const q = $('log-query').value.trim();
+  const out = $('log-output');
+  out.textContent = 'Loading logs...';
+  const qs = new URLSearchParams({ unit, lines, q });
+  const data = await apiFetch(`/api/logs?${qs.toString()}`);
+  out.textContent = data.lines.length ? data.lines.join('\n') : '(No matching log lines)';
+  out.scrollTop = out.scrollHeight;
+}
+
+async function loadConfig() {
+  const data = await apiFetch('/api/config');
+  renderConfig(data);
+}
+
+async function refreshActiveTab() {
+  try {
+    if (state.activeTab === 'overview') await loadOverview();
+    else if (state.activeTab === 'qqmusic') await loadQQMusic();
+    else if (state.activeTab === 'autonomy') await loadAutonomy();
+    else if (state.activeTab === 'logs') await loadLogs();
+    else if (state.activeTab === 'config') await loadConfig();
+  } catch (err) {
+    if (err.message !== 'unauthorized') showToast(`Load failed: ${err.message}`);
+  }
+}
+
+/* ---------- Events ---------- */
+function bindEvents() {
+  $('login-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const errBox = $('login-error');
+    errBox.classList.add('hidden');
+    const pwd = $('login-password').value;
+    $('login-submit').disabled = true;
+    try {
+      const res = await apiFetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pwd }),
+      });
+      state.csrfToken = res.csrf_token || '';
+      $('login-password').value = '';
+      showApp();
+      await loadOverview();
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove('hidden');
+    } finally {
+      $('login-submit').disabled = false;
+    }
+  });
+
+  $('btn-logout').addEventListener('click', async () => {
+    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    state.csrfToken = '';
+    showLogin();
+  });
+
+  $('btn-refresh').addEventListener('click', () => refreshActiveTab());
+
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      state.activeTab = btn.dataset.tab;
+      $(`tab-${state.activeTab}`).classList.add('active');
+      await refreshActiveTab();
+    });
+  });
+
+  // QQ Music controls
+  $('btn-qq-check').addEventListener('click', async () => {
+    const btn = $('btn-qq-check');
+    const box = $('qq-check-result');
+    btn.disabled = true;
+    box.textContent = 'Checking QQ Music session in headless browser on host (5-12s)...';
+    box.classList.remove('hidden');
+    try {
+      const res = await apiFetch('/api/qqmusic/check', { method: 'POST' });
+      box.textContent = `Check result: ${res.check.message} (${res.check.status})`;
+      if (res.status) renderQQStatus(res.status);
+    } catch (err) {
+      box.textContent = `Check failed: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function startQr(mode) {
+    try {
+      state.lastQrUpdatedAt = 0;
+      const res = await apiFetch('/api/qqmusic/qr/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      showToast(res.message || 'Started QR sign-in session');
+      await loadQQMusic();
+    } catch (err) {
+      showToast(`Failed to start QR session: ${err.message}`);
+    }
+  }
+
+  $('btn-qq-start-qq').addEventListener('click', () => startQr('qq'));
+  $('btn-qq-start-wx').addEventListener('click', () => startQr('wechat'));
+  $('btn-qr-to-qq').addEventListener('click', async () => {
+    await apiFetch('/api/qqmusic/qr/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'qq' }),
+    }).catch((err) => showToast(err.message));
+  });
+  $('btn-qr-to-wx').addEventListener('click', async () => {
+    await apiFetch('/api/qqmusic/qr/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'wechat' }),
+    }).catch((err) => showToast(err.message));
+  });
+  $('btn-qq-stop').addEventListener('click', async () => {
+    await apiFetch('/api/qqmusic/qr/stop', { method: 'POST' }).catch(() => {});
+    await loadQQMusic();
+  });
+
+  // Logs
+  $('btn-log-load').addEventListener('click', loadLogs);
+  $('log-unit').addEventListener('change', loadLogs);
+  $('log-lines').addEventListener('change', loadLogs);
+  $('log-query').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') loadLogs();
+  });
+
+  // Confirm modal
+  $('confirm-cancel').addEventListener('click', closeConfirm);
+  $('confirm-ok').addEventListener('click', async () => {
+    const fn = state.confirmAction;
+    closeConfirm();
+    if (fn) await fn();
+  });
+}
+
+async function boot() {
+  bindEvents();
+  try {
+    const status = await apiFetch('/api/auth/status');
+    if (status.authenticated) {
+      state.csrfToken = status.csrf_token || '';
+      showApp();
+      await loadOverview();
+    } else {
+      showLogin();
+    }
+  } catch (_) {
+    showLogin();
+  }
+}
+
+boot();

@@ -1,0 +1,704 @@
+"""Read-only system, service, database, and redacted log collectors for GMN Panel."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.metadata
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+BEIJING = timezone(timedelta(hours=8))
+
+BOT_DIR = Path(os.environ.get('GMN_BOT_DIR', '/opt/homelab/gmn_bot'))
+HA_DIR = Path(os.environ.get('GMN_HA_DIR', '/opt/homelab/homeassistant'))
+FOOD_MAP_URL = os.environ.get('GMN_FOOD_MAP_URL', 'http://127.0.0.1:8788/api/foods')
+ONEBOT_WS_URL = os.environ.get('GMN_ONEBOT_WS_URL', 'ws://127.0.0.1:3001')
+
+MONITORED_UNITS = (
+    ('gmn-bot.service', 'GMN Bot Core', True),
+    ('gmn-proxy.service', 'Isolated Proxy (mihomo)', True),
+    ('xiaoai-gemini.service', 'XiaoAi Pro -> Gemini Bridge', False),
+    ('gmn-napcat.service', 'NapCat OneBot Bridge', False),
+    ('gmn-dress.path', 'Dress Auto-Submission Watcher', False),
+    ('cloudflared.service', 'Cloudflare Tunnel', False),
+    ('gmn-panel.service', 'GMN Web Panel', False),
+)
+
+RESTARTABLE_UNITS = frozenset({'gmn-bot.service', 'gmn-proxy.service'})
+
+LOG_UNITS = {
+    'gmn-bot': 'gmn-bot.service',
+    'gmn-proxy': 'gmn-proxy.service',
+    'xiaoai-gemini': 'xiaoai-gemini.service',
+    'gmn-napcat': 'gmn-napcat.service',
+    'gmn-dress': 'gmn-dress.service',
+    'cloudflared': 'cloudflared.service',
+    'gmn-panel': 'gmn-panel.service',
+}
+
+SECRET_KEY_MARKERS = ('KEY', 'TOKEN', 'SECRET', 'PASS', 'COOKIE', 'AUTH', 'CREDENTIAL', 'CODE', 'PSK')
+
+REDACT_PATTERNS = (
+    re.compile(r'AIza[0-9A-Za-z_-]{20,}'),
+    re.compile(r'\bsk-(?:proj-|ant-)?[0-9A-Za-z_-]{16,}'),
+    re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}'),
+    re.compile(r'\bgithub_pat_[0-9A-Za-z_]{20,}'),
+    re.compile(r'(?i)(Bearer\s+)[0-9A-Za-z._~+/-]{12,}'),
+    re.compile(r'(?i)((?:qqmusic_key|qm_keyst|p_skey|skey|api_key|token|secret|password)\s*[=:]\s*)[^\s,;\"\'&]+'),
+)
+
+SAFE_GROUP_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+
+def redact_text(text: str) -> str:
+    result = text
+    for pattern in REDACT_PATTERNS:
+        if pattern.groups:
+            result = pattern.sub(r'\1[REDACTED]', result)
+        else:
+            result = pattern.sub('[REDACTED]', result)
+    return result
+
+
+def is_secret_key(key: str) -> bool:
+    upper = str(key).upper()
+    return any(marker in upper for marker in SECRET_KEY_MARKERS)
+
+
+def _fmt_ts(ts: float | int | None) -> str | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts), tz=BEIJING).strftime('%Y-%m-%d %H:%M:%S')
+    except (OSError, ValueError, OverflowError, TypeError):
+        return None
+
+
+def _read_json(path: Path, default: Any = None) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return default
+
+
+@contextmanager
+def _open_ro_sqlite(path: Path):
+    """Yield a read-only SQLite connection; snapshot-copies WAL DBs into PrivateTmp when dir is read-only."""
+    if not path.is_file():
+        yield None
+        return
+    conn = None
+    tmp_dir = None
+    try:
+        try:
+            conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=1.5)
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA query_only = ON')
+            conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
+        except sqlite3.OperationalError:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                conn = None
+            tmp_dir = tempfile.TemporaryDirectory(prefix='gmn-rodb-')
+            dst = Path(tmp_dir.name) / path.name
+            shutil.copy2(path, dst)
+            wal = Path(f'{path}-wal')
+            if wal.is_file() and wal.stat().st_size <= 32 * 1024 * 1024:
+                shutil.copy2(wal, Path(f'{dst}-wal'))
+            conn = sqlite3.connect(str(dst), timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA query_only = ON')
+        yield conn
+    except (OSError, sqlite3.Error):
+        yield None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+
+
+async def _run_cmd(*args: str, timeout: float = 5.0) -> tuple[int, str, str]:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return (
+            proc.returncode if proc.returncode is not None else 1,
+            stdout.decode('utf-8', errors='replace'),
+            stderr.decode('utf-8', errors='replace'),
+        )
+    except (OSError, asyncio.TimeoutError) as err:
+        return 1, '', str(err)
+
+
+def collect_host_metrics() -> dict[str, Any]:
+    mem_total = mem_avail = swap_total = swap_free = 0
+    try:
+        for line in Path('/proc/meminfo').read_text(encoding='utf-8').splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            key, val = parts[0].rstrip(':'), int(parts[1]) * 1024
+            if key == 'MemTotal':
+                mem_total = val
+            elif key == 'MemAvailable':
+                mem_avail = val
+            elif key == 'SwapTotal':
+                swap_total = val
+            elif key == 'SwapFree':
+                swap_free = val
+    except OSError:
+        pass
+
+    load1 = load5 = load15 = 0.0
+    try:
+        load1, load5, load15 = os.getloadavg()
+    except (OSError, AttributeError):
+        pass
+
+    uptime_s = 0.0
+    try:
+        uptime_s = float(Path('/proc/uptime').read_text(encoding='utf-8').split()[0])
+    except (OSError, ValueError):
+        pass
+
+    temp_c = None
+    try:
+        raw = Path('/sys/class/thermal/thermal_zone0/temp').read_text(encoding='utf-8').strip()
+        temp_c = round(int(raw) / 1000.0, 1)
+    except (OSError, ValueError):
+        pass
+
+    disk = shutil.disk_usage(Path.cwd().anchor or '/')
+    return {
+        'hostname': os.uname().nodename if hasattr(os, 'uname') else 'localhost',
+        'cpu_count': os.cpu_count() or 1,
+        'load': [round(load1, 2), round(load5, 2), round(load15, 2)],
+        'temp_c': temp_c,
+        'uptime_seconds': int(uptime_s),
+        'memory': {
+            'total_bytes': mem_total,
+            'used_bytes': max(0, mem_total - mem_avail),
+            'available_bytes': mem_avail,
+            'used_pct': round((mem_total - mem_avail) * 100.0 / mem_total, 1) if mem_total else 0.0,
+        },
+        'swap': {
+            'total_bytes': swap_total,
+            'used_bytes': max(0, swap_total - swap_free),
+            'used_pct': round((swap_total - swap_free) * 100.0 / swap_total, 1) if swap_total else 0.0,
+        },
+        'disk': {
+            'total_bytes': disk.total,
+            'used_bytes': disk.used,
+            'free_bytes': disk.free,
+            'used_pct': round(disk.used * 100.0 / disk.total, 1) if disk.total else 0.0,
+        },
+        'server_time': datetime.now(BEIJING).strftime('%Y-%m-%d %H:%M:%S'),
+    }
+
+
+async def collect_network() -> dict[str, Any]:
+    active_wifi = None
+    saved_wifi: list[dict[str, Any]] = []
+    ip_addr = None
+
+    rc, out, _ = await _run_cmd('nmcli', '-t', '-f', 'ACTIVE,SSID,SIGNAL,FREQ,DEVICE', 'dev', 'wifi', 'list', '--rescan', 'no')
+    if rc == 0:
+        for line in out.splitlines():
+            parts = line.split(':')
+            if len(parts) >= 5 and parts[0] == 'yes':
+                active_wifi = {
+                    'ssid': parts[1],
+                    'signal': int(parts[2]) if parts[2].isdigit() else None,
+                    'freq': parts[3],
+                    'device': parts[4],
+                }
+                break
+
+    rc, out, _ = await _run_cmd('nmcli', '-t', '-f', 'NAME,TYPE,AUTOCONNECT-PRIORITY,DEVICE', 'con', 'show')
+    if rc == 0:
+        for line in out.splitlines():
+            parts = line.split(':')
+            if len(parts) >= 4 and parts[1] == '802-11-wireless':
+                saved_wifi.append({
+                    'name': parts[0],
+                    'priority': int(parts[2]) if parts[2].lstrip('-').isdigit() else 0,
+                    'device': parts[3],
+                    'active': bool(parts[3]),
+                })
+        saved_wifi.sort(key=lambda item: (-item['priority'], item['name']))
+
+    rc, out, _ = await _run_cmd('hostname', '-I')
+    if rc == 0 and out.strip():
+        ips = [tok for tok in out.split() if '.' in tok and not tok.startswith('172.') and not tok.startswith('127.')]
+        ip_addr = ips[0] if ips else out.split()[0]
+
+    return {
+        'ip': ip_addr,
+        'active_wifi': active_wifi,
+        'saved_wifi': saved_wifi,
+    }
+
+
+async def collect_services() -> list[dict[str, Any]]:
+    results = []
+    props = 'ActiveState,SubState,MainPID,ActiveEnterTimestamp,MemoryCurrent,Description'
+    for unit, label, restartable in MONITORED_UNITS:
+        rc, out, _ = await _run_cmd('systemctl', 'show', unit, '-p', props)
+        info: dict[str, str] = {}
+        if rc == 0:
+            for line in out.splitlines():
+                if '=' in line:
+                    k, v = line.split('=', 1)
+                    info[k] = v
+        mem_raw = info.get('MemoryCurrent', '')
+        mem_bytes = int(mem_raw) if mem_raw.isdigit() else None
+        pid_raw = info.get('MainPID', '0')
+        pid = int(pid_raw) if pid_raw.isdigit() and int(pid_raw) > 0 else None
+        # Fall back to /proc/<pid>/status VmRSS when cgroup memory accounting is off
+        if mem_bytes is None and pid:
+            try:
+                for line in Path(f'/proc/{pid}/status').read_text(encoding='utf-8').splitlines():
+                    if line.startswith('VmRSS:'):
+                        mem_bytes = int(line.split()[1]) * 1024
+                        break
+            except (OSError, ValueError):
+                pass
+        results.append({
+            'unit': unit,
+            'label': label,
+            'active_state': info.get('ActiveState', 'unknown'),
+            'sub_state': info.get('SubState', 'unknown'),
+            'pid': pid,
+            'since': info.get('ActiveEnterTimestamp', ''),
+            'memory_bytes': mem_bytes,
+            'restartable': restartable,
+        })
+    return results
+
+
+async def collect_docker() -> list[dict[str, Any]]:
+    rc, out, _ = await _run_cmd('docker', 'ps', '-a', '--format', '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}')
+    containers = []
+    if rc == 0:
+        for line in out.splitlines():
+            parts = line.split('\t')
+            if len(parts) >= 4:
+                containers.append({
+                    'name': parts[0],
+                    'state': parts[1],
+                    'status': parts[2],
+                    'image': parts[3],
+                })
+    return containers
+
+
+async def collect_napcat_status() -> dict[str, Any]:
+    try:
+        import websockets
+    except ImportError:
+        return {'connected': False, 'online': False, 'error': 'websockets unavailable'}
+
+    try:
+        async with asyncio.timeout(3.5):
+            async with websockets.connect(ONEBOT_WS_URL, close_timeout=1) as ws:
+                out: dict[str, Any] = {'connected': True, 'online': False, 'user_id': None, 'nickname': None}
+                for action in ('get_login_info', 'get_status'):
+                    echo = f'panel-{action}'
+                    await ws.send(json.dumps({'action': action, 'params': {}, 'echo': echo}))
+                    for _ in range(12):
+                        raw = await ws.recv()
+                        msg = json.loads(raw)
+                        if msg.get('echo') == echo:
+                            data = msg.get('data') or {}
+                            if action == 'get_login_info':
+                                out['user_id'] = data.get('user_id')
+                                out['nickname'] = data.get('nickname')
+                            elif action == 'get_status':
+                                out['online'] = bool(data.get('online'))
+                                out['good'] = bool(data.get('good'))
+                            break
+                return out
+    except Exception as err:
+        return {'connected': False, 'online': False, 'error': type(err).__name__}
+
+
+def collect_food_map_summary() -> dict[str, Any]:
+    try:
+        req = urllib.request.Request(FOOD_MAP_URL, headers={'Accept': 'application/json'})
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            payload = json.loads(resp.read().decode('utf-8'))
+        foods = payload.get('foods') if isinstance(payload, dict) else []
+        by_source: dict[str, int] = {}
+        cities: set[str] = set()
+        for item in foods:
+            if isinstance(item, dict):
+                src = str(item.get('source_name') or 'Unknown')
+                by_source[src] = by_source.get(src, 0) + 1
+                if item.get('city'):
+                    cities.add(str(item['city']))
+        return {
+            'available': True,
+            'total': len(foods),
+            'cities': len(cities),
+            'by_source': by_source,
+        }
+    except Exception as err:
+        return {'available': False, 'total': 0, 'error': type(err).__name__}
+
+
+def collect_backup_and_report(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
+    settings = _read_json(bot_dir / 'local_settings.json', {}) or {}
+    raw_group = settings.get('ALBUM_BACKUP_GROUP_ID') or os.environ.get('GMN_ALBUM_GROUP_ID', '')
+    group_id = str(raw_group).strip()
+    backup = None
+    safe_group_id = group_id if SAFE_GROUP_ID_RE.fullmatch(group_id) else None
+    if safe_group_id:
+        backup_file = bot_dir / 'album-backups' / safe_group_id / 'daily-backup.json'
+        backup = _read_json(backup_file, None)
+    report_state = _read_json(bot_dir / 'logs' / 'daily_report_state.json', None)
+    return {
+        'album_backup': backup,
+        'album_group_id': safe_group_id,
+        'daily_report': report_state,
+    }
+
+
+def _parse_nameservers(text: str) -> list[str]:
+    return [line.split()[1] for line in text.splitlines() if line.strip().startswith('nameserver') and len(line.split()) >= 2]
+
+
+async def collect_home_assistant(ha_dir: Path = HA_DIR) -> dict[str, Any]:
+    http_ok = False
+    try:
+        req = urllib.request.Request('http://127.0.0.1:8123/manifest.json', headers={'Accept': 'application/json'})
+
+        def _probe():
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                return resp.status == 200
+
+        http_ok = await asyncio.to_thread(_probe)
+    except Exception:
+        http_ok = False
+
+    exposed_count = 0
+    cfg = ha_dir / 'config' / 'configuration.yaml'
+    if cfg.is_file():
+        try:
+            exposed_count = sum(
+                1 for line in cfg.read_text(encoding='utf-8').splitlines() if line.strip() == 'expose: true'
+            )
+        except OSError:
+            pass
+
+    dns_in_sync: bool | None = None
+    container_dns: list[str] = []
+    try:
+        host_dns = _parse_nameservers(Path('/etc/resolv.conf').read_text(encoding='utf-8'))
+        rc, out, _ = await _run_cmd('docker', 'exec', 'homeassistant', 'cat', '/etc/resolv.conf', timeout=3.0)
+        if rc == 0:
+            container_dns = _parse_nameservers(out)
+            dns_in_sync = bool(host_dns) and host_dns == container_dns
+    except OSError:
+        pass
+
+    xiaomi_recent_errors = 0
+    ha_log = ha_dir / 'config' / 'home-assistant.log'
+    if ha_log.is_file():
+        try:
+            lines = ha_log.read_text(encoding='utf-8', errors='replace').splitlines()[-120:]
+            xiaomi_recent_errors = sum(
+                1 for ln in lines if 'ERROR' in ln and ('xiaomi_home' in ln or 'ha.api.io.mi.com' in ln or '__mips_connect' in ln)
+            )
+        except OSError:
+            pass
+
+    return {
+        'http_ok': http_ok,
+        'exposed_entities': exposed_count,
+        'dns_in_sync': dns_in_sync,
+        'container_dns': container_dns,
+        'xiaomi_recent_errors': xiaomi_recent_errors,
+    }
+
+
+def collect_autonomy_and_usage(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
+    try:
+        autonomy_version = importlib.metadata.version('gmn-autonomy')
+    except importlib.metadata.PackageNotFoundError:
+        autonomy_version = 'unknown'
+
+    autonomy: dict[str, Any] = {
+        'version': autonomy_version,
+        'counts': {},
+        'desires': [],
+        'profiles': [],
+        'recent_reviews': [],
+        'outreach': [],
+        'outreach_outcomes': [],
+        'evolution_control': None,
+    }
+
+    with _open_ro_sqlite(bot_dir / 'autonomy.local.sqlite3') as conn:
+        if conn is not None:
+            for tbl in (
+                'memories', 'social_memories_v3', 'social_profiles', 'social_reviews',
+                'autonomy_desires', 'social_outreach_v3', 'social_outreach_outcomes',
+                'social_permissions_v3', 'social_pending_delivery',
+            ):
+                try:
+                    row = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
+                    autonomy['counts'][tbl] = row[0] if row else 0
+                except sqlite3.Error:
+                    autonomy['counts'][tbl] = 0
+
+            try:
+                for r in conn.execute(
+                    'SELECT topic, source, kind, actor, day, at, tier FROM autonomy_desires ORDER BY at DESC LIMIT 30'
+                ):
+                    autonomy['desires'].append({
+                        'topic': r['topic'],
+                        'source': r['source'],
+                        'kind': r['kind'],
+                        'actor': r['actor'],
+                        'tier': r['tier'],
+                        'at': _fmt_ts(r['at']),
+                    })
+            except sqlite3.Error:
+                pass
+
+            try:
+                for r in conn.execute(
+                    'SELECT kind, owner, updated, warmth, style, room FROM social_profiles ORDER BY updated DESC LIMIT 30'
+                ):
+                    autonomy['profiles'].append({
+                        'kind': r['kind'],
+                        'owner': r['owner'],
+                        'warmth': r['warmth'],
+                        'style': r['style'],
+                        'room': r['room'],
+                        'updated': _fmt_ts(r['updated']),
+                    })
+            except sqlite3.Error:
+                pass
+
+            try:
+                for r in conn.execute(
+                    'SELECT id, kind, owner, at, turns, ai_tone, engagement, mood_shift, speaker '
+                    'FROM social_reviews ORDER BY at DESC LIMIT 20'
+                ):
+                    autonomy['recent_reviews'].append({
+                        'id': r['id'],
+                        'kind': r['kind'],
+                        'owner': r['owner'],
+                        'turns': r['turns'],
+                        'ai_tone': r['ai_tone'],
+                        'engagement': r['engagement'],
+                        'mood_shift': r['mood_shift'],
+                        'speaker': r['speaker'],
+                        'at': _fmt_ts(r['at']),
+                    })
+            except sqlite3.Error:
+                pass
+
+            try:
+                for r in conn.execute(
+                    'SELECT kind, owner, consent, due, topic, sent, awaiting, positive_reply '
+                    'FROM social_outreach_v3 ORDER BY sent DESC LIMIT 20'
+                ):
+                    autonomy['outreach'].append({
+                        'kind': r['kind'],
+                        'owner': r['owner'],
+                        'consent': r['consent'],
+                        'topic': r['topic'],
+                        'sent': _fmt_ts(r['sent']),
+                        'due': _fmt_ts(r['due']),
+                        'awaiting': r['awaiting'],
+                        'positive_reply': r['positive_reply'],
+                    })
+            except sqlite3.Error:
+                pass
+
+            try:
+                for r in conn.execute(
+                    'SELECT day, event, kind, owner, at FROM social_outreach_outcomes ORDER BY at DESC LIMIT 20'
+                ):
+                    autonomy['outreach_outcomes'].append({
+                        'day': r['day'],
+                        'event': r['event'],
+                        'kind': r['kind'],
+                        'owner': r['owner'],
+                        'at': _fmt_ts(r['at']),
+                    })
+            except sqlite3.Error:
+                pass
+
+    with _open_ro_sqlite(bot_dir / 'auto_evolution.local.sqlite3') as evo_conn:
+        if evo_conn is not None:
+            try:
+                row = evo_conn.execute('SELECT paused, checked_day, triggered_at FROM control LIMIT 1').fetchone()
+                if row:
+                    autonomy['evolution_control'] = {
+                        'paused': bool(row['paused']),
+                        'checked_day': row['checked_day'],
+                        'triggered_at': _fmt_ts(row['triggered_at']),
+                    }
+            except sqlite3.Error:
+                pass
+
+    usage: dict[str, Any] = {'daily': [], 'hourly': [], 'daily_budget_points': 100}
+    settings = _read_json(bot_dir / 'local_settings.json', {}) or {}
+    if isinstance(settings.get('GEMINI_PAID_DAILY_POINTS'), (int, float)):
+        usage['daily_budget_points'] = settings['GEMINI_PAID_DAILY_POINTS']
+
+    with _open_ro_sqlite(bot_dir / 'paid_gemini_usage.sqlite3') as usage_conn:
+        if usage_conn is not None:
+            try:
+                rows = usage_conn.execute('SELECT day, calls FROM daily_calls ORDER BY day DESC LIMIT 20').fetchall()
+                usage['daily'] = [{'day': r['day'], 'points': round(float(r['calls']), 2)} for r in rows]
+                hrows = usage_conn.execute(
+                    'SELECT hour, purpose, model, attempts, points, settled, input_tokens, output_tokens '
+                    'FROM hourly_usage ORDER BY hour DESC LIMIT 30'
+                ).fetchall()
+                usage['hourly'] = [
+                    {
+                        'hour': r['hour'],
+                        'purpose': r['purpose'],
+                        'model': r['model'],
+                        'attempts': r['attempts'],
+                        'points': round(float(r['points']), 2),
+                        'settled': bool(r['settled']),
+                        'input_tokens': r['input_tokens'],
+                        'output_tokens': r['output_tokens'],
+                    }
+                    for r in hrows
+                ]
+            except sqlite3.Error:
+                pass
+
+    media_stats: dict[str, Any] = {'vision_cache_rows': 0, 'stickers': {}}
+    with _open_ro_sqlite(bot_dir / 'vision_cache.sqlite3') as vis_conn:
+        if vis_conn is not None:
+            try:
+                row = vis_conn.execute('SELECT COUNT(*) FROM vision_results').fetchone()
+                media_stats['vision_cache_rows'] = row[0] if row else 0
+            except sqlite3.Error:
+                pass
+
+    with _open_ro_sqlite(bot_dir / 'stickers' / 'index.sqlite3') as stk_conn:
+        if stk_conn is not None:
+            try:
+                for tbl in ('stickers', 'aliases', 'blocked_images', 'sent_images'):
+                    row = stk_conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
+                    media_stats['stickers'][tbl] = row[0] if row else 0
+            except sqlite3.Error:
+                pass
+
+    return {
+        'autonomy': autonomy,
+        'usage': usage,
+        'media': media_stats,
+    }
+
+
+def collect_config_summary(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
+    raw_settings = _read_json(bot_dir / 'local_settings.json', {}) or {}
+    safe_settings: list[dict[str, Any]] = []
+    for k, v in sorted(raw_settings.items()):
+        if is_secret_key(k):
+            safe_settings.append({'key': k, 'value': 'Configured (hidden)' if v else 'Not set', 'redacted': True})
+        else:
+            safe_settings.append({'key': k, 'value': v, 'redacted': False})
+
+    admins = _read_json(bot_dir / 'admins.json', {}) or {}
+    whitelist = _read_json(bot_dir / 'whitelist.json', []) or []
+    blacklist = _read_json(bot_dir / 'blacklist.json', []) or []
+    triggers = _read_json(bot_dir / 'triggers.json', []) or []
+    schedule = _read_json(bot_dir / 'schedule.json', []) or []
+    reminders = _read_json(bot_dir / 'reminders.json', []) or []
+    regions = _read_json(bot_dir / 'regions.json', {}) or {}
+    people = _read_json(bot_dir / 'people.json', {}) or {}
+    model_mode = _read_json(bot_dir / 'model_mode.json', {}) or {}
+    language = _read_json(bot_dir / 'language_settings.json', {}) or {}
+
+    return {
+        'model_mode': model_mode,
+        'language': language,
+        'settings': safe_settings,
+        'admins': admins.get('superadmins', {}) if isinstance(admins, dict) else {},
+        'whitelist': whitelist if isinstance(whitelist, list) else [],
+        'blacklist': blacklist if isinstance(blacklist, list) else [],
+        'triggers': triggers if isinstance(triggers, list) else [],
+        'schedule': schedule if isinstance(schedule, list) else [],
+        'reminders': [
+            {
+                'id': item.get('id'),
+                'user': item.get('user'),
+                'kind': item.get('kind'),
+                'group': item.get('group'),
+                'due': _fmt_ts(item.get('due')),
+                'content': item.get('content'),
+                'status': item.get('status'),
+            }
+            for item in (reminders if isinstance(reminders, list) else [])
+            if isinstance(item, dict)
+        ],
+        'regions_count': len(regions) if isinstance(regions, dict) else 0,
+        'people_count': len(people) if isinstance(people, dict) else 0,
+    }
+
+
+async def collect_logs(unit_key: str, lines: int = 120, query: str = '') -> dict[str, Any]:
+    unit = LOG_UNITS.get(unit_key)
+    if not unit:
+        raise ValueError('Unsupported log unit')
+    lines = max(10, min(int(lines), 400))
+    rc, out, err = await _run_cmd(
+        'journalctl', '-u', unit, '-n', str(lines), '--no-pager', '-o', 'short-iso',
+        timeout=6.0,
+    )
+    raw_lines = out.splitlines() if rc == 0 else [err or 'journalctl unavailable']
+    needle = query.strip().lower()
+    filtered = []
+    for line in raw_lines:
+        clean = redact_text(line)
+        if not needle or needle in clean.lower():
+            filtered.append(clean)
+    return {
+        'unit': unit,
+        'unit_key': unit_key,
+        'lines': filtered[-lines:],
+        'total_matched': len(filtered),
+    }
+
+
+async def restart_service(unit: str) -> dict[str, Any]:
+    if unit not in RESTARTABLE_UNITS:
+        raise PermissionError('Service restart not allowed')
+    rc, out, err = await _run_cmd('systemctl', 'restart', unit, timeout=25.0)
+    return {
+        'ok': rc == 0,
+        'unit': unit,
+        'message': (out or err or ('Restarted ' + unit)).strip(),
+    }

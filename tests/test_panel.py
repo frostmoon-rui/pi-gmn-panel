@@ -1,0 +1,267 @@
+"""Standalone unit, HTTP security, and repository hygiene tests for Pi GMN Panel."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from aiohttp.test_utils import AioHTTPTestCase
+
+PANEL_DIR = Path(__file__).resolve().parent.parent
+if str(PANEL_DIR) not in sys.path:
+    sys.path.insert(0, str(PANEL_DIR))
+
+import collectors
+import qqmusic_login
+import server
+
+
+class RedactionAndCollectorTests(unittest.TestCase):
+    def test_redact_text_strips_common_secrets(self):
+        sample = (
+            'key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456 '
+            'openai=sk-proj-abcdefghijklmnopqrstuvwxyz1234 '
+            'gh=ghp_1234567890abcdefghijklmnopqrstuv '
+            'Authorization: Bearer superSecretTokenValue12345 '
+            'qqmusic_key=MySecretCookieVal; next=ok'
+        )
+        redacted = collectors.redact_text(sample)
+        self.assertNotIn('AIzaSy', redacted)
+        self.assertNotIn('sk-proj-', redacted)
+        self.assertNotIn('ghp_12345', redacted)
+        self.assertNotIn('superSecretTokenValue', redacted)
+        self.assertNotIn('MySecretCookieVal', redacted)
+        self.assertIn('[REDACTED]', redacted)
+        self.assertIn('next=ok', redacted)
+
+    def test_config_summary_redacts_secret_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'local_settings.json').write_text(
+                json.dumps({
+                    'GEMINI_API_KEY': 'AIzaSuperSecretValue',
+                    'AMAP_JS_SECURITY_CODE': 'secret-code-123',
+                    'ENABLE_AUTONOMY': True,
+                    'MASTER_QQ': 123456,
+                }),
+                encoding='utf-8',
+            )
+            summary = collectors.collect_config_summary(root)
+            by_key = {row['key']: row for row in summary['settings']}
+            self.assertTrue(by_key['GEMINI_API_KEY']['redacted'])
+            self.assertNotIn('AIzaSuperSecretValue', str(by_key['GEMINI_API_KEY']['value']))
+            self.assertTrue(by_key['AMAP_JS_SECURITY_CODE']['redacted'])
+            self.assertFalse(by_key['ENABLE_AUTONOMY']['redacted'])
+            self.assertIs(by_key['ENABLE_AUTONOMY']['value'], True)
+
+    def test_backup_collector_requires_explicit_group_id_and_blocks_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch.dict(os.environ, {'GMN_ALBUM_GROUP_ID': ''}, clear=False):
+                empty = collectors.collect_backup_and_report(root)
+                self.assertIsNone(empty['album_group_id'])
+                self.assertIsNone(empty['album_backup'])
+
+            (root / 'local_settings.json').write_text(
+                json.dumps({'ALBUM_BACKUP_GROUP_ID': '../escape'}),
+                encoding='utf-8',
+            )
+            unsafe = collectors.collect_backup_and_report(root)
+            self.assertIsNone(unsafe['album_group_id'])
+            self.assertIsNone(unsafe['album_backup'])
+
+            backup_dir = root / 'album-backups' / 'demo-group-01'
+            backup_dir.mkdir(parents=True)
+            (backup_dir / 'daily-backup.json').write_text(
+                json.dumps({'date': '2026-12-30', 'albums': 3, 'existing': 42, 'failed': 0}),
+                encoding='utf-8',
+            )
+            (root / 'local_settings.json').write_text(
+                json.dumps({'ALBUM_BACKUP_GROUP_ID': 'demo-group-01'}),
+                encoding='utf-8',
+            )
+            loaded = collectors.collect_backup_and_report(root)
+            self.assertEqual(loaded['album_group_id'], 'demo-group-01')
+            self.assertEqual(loaded['album_backup']['existing'], 42)
+
+    def test_read_only_autonomy_and_usage_collector(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            con = sqlite3.connect(root / 'autonomy.local.sqlite3')
+            con.executescript(
+                '''
+                CREATE TABLE autonomy_desires(bot INTEGER, topic TEXT, source TEXT, kind TEXT, actor TEXT, day INTEGER, at REAL, tier TEXT);
+                CREATE TABLE memories(id INTEGER PRIMARY KEY, bot INTEGER, actor INTEGER, text TEXT, expires REAL);
+                CREATE TABLE social_memories_v3(bot INTEGER, kind TEXT, owner INTEGER, speaker INTEGER, tier TEXT, fact_key TEXT, text TEXT, topic TEXT, updated REAL, expires REAL);
+                CREATE TABLE social_profiles(bot INTEGER, kind TEXT, owner INTEGER, updated REAL, warmth INTEGER, style TEXT, room TEXT);
+                CREATE TABLE social_reviews(id INTEGER PRIMARY KEY, bot INTEGER, kind TEXT, owner INTEGER, at REAL, turns INTEGER, ai_tone INTEGER, engagement TEXT, mood_shift TEXT, speaker INTEGER);
+                CREATE TABLE social_outreach_v3(bot INTEGER, kind TEXT, owner INTEGER, consent INTEGER, last_in REAL, due REAL, topic TEXT, sent REAL, awaiting INTEGER, positive_reply INTEGER);
+                CREATE TABLE social_outreach_outcomes(bot INTEGER, day TEXT, event TEXT, kind TEXT, owner INTEGER, at REAL);
+                CREATE TABLE social_permissions_v3(bot INTEGER, kind TEXT, owner INTEGER, speaker INTEGER, enabled INTEGER);
+                CREATE TABLE social_pending_delivery(bot INTEGER, token TEXT, expires REAL, kind TEXT, owner INTEGER, due REAL, topic TEXT);
+                INSERT INTO autonomy_desires VALUES (1, 'tool_recovery', 'friction', 'internal', '', 1, 1798000000.0, 'self');
+                '''
+            )
+            con.commit()
+            con.close()
+
+            data = collectors.collect_autonomy_and_usage(root)
+            self.assertEqual(data['autonomy']['counts']['autonomy_desires'], 1)
+            self.assertEqual(data['autonomy']['desires'][0]['topic'], 'tool_recovery')
+
+    def test_parse_nameservers_and_xiaoai_log_unit(self):
+        sample = '# generated\nnameserver 192.0.2.1\nnameserver 1.1.1.1\n'
+        self.assertEqual(collectors._parse_nameservers(sample), ['192.0.2.1', '1.1.1.1'])
+        self.assertEqual(collectors.LOG_UNITS['xiaoai-gemini'], 'xiaoai-gemini.service')
+
+    def test_qqmusic_manager_handles_missing_music_capture(self):
+        mgr = qqmusic_login.QQMusicQRManager()
+        with patch.object(qqmusic_login, '_import_music_capture', side_effect=ImportError('no module')):
+            st = mgr.get_status()
+            self.assertFalse(st['browser_ready'])
+            self.assertEqual(st['error'], 'music_capture module unavailable')
+            chk = mgr.check_login_live()
+            self.assertEqual(chk['status'], 'unavailable')
+
+
+class PanelHTTPTests(AioHTTPTestCase):
+    async def get_application(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._bot_dir = Path(self._tmp.name)
+        (self._bot_dir / 'local_settings.json').write_text(
+            json.dumps({'GEMINI_API_KEY': 'AIzaHiddenSecretKey1234567890', 'ENABLE_AUTONOMY': True}),
+            encoding='utf-8',
+        )
+        self._fake_qr = MagicMock()
+        self._fake_qr.get_status.return_value = {
+            'capture_enabled': True,
+            'profile_dir': '/tmp/profile',
+            'profile_initialized': False,
+            'cookies_present': False,
+            'browser_executable': '/usr/bin/chromium',
+            'browser_ready': True,
+            'cookie_expiry': None,
+            'cookie_remaining_hours': None,
+            'cookie_valid': False,
+            'last_check': {'status': None, 'checked_at': None},
+            'qr_session': {
+                'active': False,
+                'state': 'idle',
+                'mode': 'qq',
+                'message': 'idle',
+                'has_qr': False,
+                'qr_updated_at': 0,
+                'remaining_seconds': 0,
+            },
+        }
+        self._fake_qr.get_qr_png.return_value = None
+        self._fake_qr.stop_qr.return_value = {'ok': True}
+        return server.create_app(
+            password='test-panel-password-123',
+            session_secret='test-signing-secret-456',
+            bot_dir=self._bot_dir,
+            qr_manager=self._fake_qr,
+        )
+
+    async def tearDownAsync(self):
+        await super().tearDownAsync()
+        self._tmp.cleanup()
+
+    async def test_unauthenticated_endpoints_return_401(self):
+        for path in ('/api/overview', '/api/autonomy', '/api/config', '/api/logs?unit=gmn-bot', '/api/qqmusic/status'):
+            resp = await self.client.get(path)
+            self.assertEqual(resp.status, 401, path)
+
+    async def test_static_assets_and_path_traversal_blocked(self):
+        idx = await self.client.get('/')
+        self.assertEqual(idx.status, 200)
+        self.assertEqual(idx.headers.get('X-Frame-Options'), 'DENY')
+        self.assertIn("default-src 'self'", idx.headers.get('Content-Security-Policy', ''))
+
+        bad = await self.client.get('/static/../server.py')
+        self.assertEqual(bad.status, 404)
+
+    async def test_login_csrf_bearer_and_whitelisted_restart_protection(self):
+        bad = await self.client.post('/api/auth/login', json={'password': 'wrong'})
+        self.assertEqual(bad.status, 401)
+
+        ok = await self.client.post('/api/auth/login', json={'password': 'test-panel-password-123'})
+        self.assertEqual(ok.status, 200)
+        body = await ok.json()
+        csrf = body['csrf_token']
+        self.assertTrue(csrf)
+
+        cfg = await self.client.get('/api/config')
+        self.assertEqual(cfg.status, 200)
+        text = await cfg.text()
+        self.assertNotIn('AIzaHiddenSecretKey', text)
+        self.assertIn('Configured (hidden)', text)
+
+        no_csrf = await self.client.post('/api/services/gmn-bot.service/restart')
+        self.assertEqual(no_csrf.status, 403)
+
+        forbidden = await self.client.post(
+            '/api/services/ssh.service/restart',
+            headers={'X-CSRF-Token': csrf},
+        )
+        self.assertEqual(forbidden.status, 403)
+
+        bad_log = await self.client.get('/api/logs?unit=sshd')
+        self.assertEqual(bad_log.status, 400)
+
+        https_login = await self.client.post(
+            '/api/auth/login',
+            json={'password': 'test-panel-password-123'},
+            headers={'X-Forwarded-Proto': 'https'},
+        )
+        self.assertEqual(https_login.status, 200)
+        self.assertIn('Secure', https_login.headers.get('Set-Cookie', ''))
+
+        bearer = await self.client.get(
+            '/api/qqmusic/status',
+            headers={'Authorization': 'Bearer test-panel-password-123'},
+        )
+        self.assertEqual(bearer.status, 200)
+
+    async def test_login_rate_limiter_blocks_after_repeated_failures(self):
+        for _ in range(server.MAX_LOGIN_FAILS):
+            resp = await self.client.post('/api/auth/login', json={'password': 'wrong'})
+            self.assertEqual(resp.status, 401)
+        blocked = await self.client.post('/api/auth/login', json={'password': 'test-panel-password-123'})
+        self.assertEqual(blocked.status, 429)
+
+
+class RepositoryHygieneTests(unittest.TestCase):
+    def test_architecture_svg_is_valid_xml(self):
+        svg_path = PANEL_DIR / 'docs' / 'architecture.svg'
+        root = ET.fromstring(svg_path.read_text(encoding='utf-8'))
+        self.assertTrue(root.tag.endswith('svg'))
+        self.assertEqual(root.attrib.get('viewBox'), '0 0 1200 480')
+
+    def test_no_leaked_private_ids_lan_ips_or_real_users(self):
+        forbidden = [
+            re.compile(r'991330706'),
+            re.compile(r'2846746046'),
+            re.compile(r'192\.168\.10\.'),
+            re.compile(r'User=frostmoonrui|Group=frostmoonrui'),
+        ]
+        for path in sorted(PANEL_DIR.rglob('*')):
+            if not path.is_file() or '.git' in path.parts or '__pycache__' in path.parts:
+                continue
+            if path.name == 'test_panel.py':
+                continue
+            text = path.read_text(encoding='utf-8', errors='ignore')
+            for pattern in forbidden:
+                self.assertIsNone(pattern.search(text), f'{pattern.pattern} leaked in {path}')
+
+
+if __name__ == '__main__':
+    unittest.main()
