@@ -10,6 +10,8 @@ Standalone `aiohttp` operations dashboard and headless QQ Music QR sign-in servi
 
 ## Features
 
+- **Conversation diagnostics** under Autonomy & Models show vision attempts, local OCR fallback, speech receipts and chime decisions from the last 400 journal entries. The authenticated activity endpoint sends only counts. A retry can produce multiple events. A missing journal is shown separately from an empty sample.
+
 - **Read-only host & bot overview**: CPU load/temperature, memory/swap/disk meters, NetworkManager Wi-Fi priority, systemd service state, Docker containers, NapCat OneBot online status, food atlas probe, Home Assistant DNS/entity health, album backup status, and nightly report state.
 - **Read-only SQLite WAL snapshots**: Inspects `autonomy.local.sqlite3`, `auto_evolution.local.sqlite3`, `paid_gemini_usage.sqlite3`, `vision_cache.sqlite3`, and `stickers/index.sqlite3` with `mode=ro` and `PRAGMA query_only = ON`, falling back to temporary snapshot copies when the bot directory is mounted read-only.
 - **Auto-redacted logs & settings**: Reads `journalctl` for 7 allowlisted units and masks API keys (`AIza*`, `sk-*`, GitHub PATs, `Bearer` tokens, cookie values, and secret setting keys) before returning responses.

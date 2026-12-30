@@ -231,6 +231,35 @@ class PanelHTTPTests(AioHTTPTestCase):
         )
         self.assertEqual(bearer.status, 200)
 
+    async def test_activity_is_authenticated_and_returns_only_counts(self):
+        denied = await self.client.get('/api/activity')
+        self.assertEqual(denied.status, 401)
+        events = [
+            '[Vision candidate failed] hidden',
+            '[Vision answer] hidden',
+            '[Vision fallback] local OCR',
+            '[TTS sent]: hidden',
+            '[TTS unconfirmed]: hidden',
+            '[TTS unavailable]: hidden',
+            '[Decision chime]: welcome=0.90 -> allow',
+            '[Decision chime]: quiet=1.00 -> skip',
+            'unrelated message [TTS sent]: hidden',
+        ]
+        auth = {'Authorization': 'Bearer test-panel-password-123'}
+        with patch.object(collectors, '_run_cmd', return_value=(0, chr(10).join(events), '')) as run:
+            response = await self.client.get('/api/activity?unit=other', headers=auth)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertEqual(await response.json(), {
+                'sample': 9, 'counts': dict(vision=1, vision_failed=1, ocr=1, sent=1,
+                                           unconfirmed=1, unavailable=1, allow=1, skip=1),
+            })
+            self.assertIn('gmn-bot.service', run.call_args.args)
+        with patch.object(collectors, '_run_cmd', return_value=(1, '', 'hidden')):
+            unavailable = await self.client.get('/api/activity', headers=auth)
+            self.assertEqual(unavailable.status, 503)
+            self.assertNotIn('hidden', await unavailable.text())
+
     async def test_login_rate_limiter_blocks_after_repeated_failures(self):
         for _ in range(server.MAX_LOGIN_FAILS):
             resp = await self.client.post('/api/auth/login', json={'password': 'wrong'})

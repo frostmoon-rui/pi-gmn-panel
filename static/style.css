@@ -456,3 +456,42 @@ body {
   padding: 20px;
 }
 .modal-box h3 { margin: 0 0 8px; }
+
+/* Companion client theme */
+:root {
+  --bg: #0c101b;
+  --bg-card: #121b2b;
+  --bg-elev: #1b283e;
+  --border: #30415a;
+  --muted: #a6b8d0;
+  --primary: #84e5cb;
+  --primary-hover: #a1f4de;
+}
+body { background: radial-gradient(ellipse at top left, #18374a 0, var(--bg) 52%); }
+.brand-dot, .brand-mark {
+  width: 40px; height: 40px; flex-shrink: 0; font-size: 0; border: none;
+  background: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0MCIgaGVpZ2h0PSI0MCIgdmlld0JveD0iMCAwIDQwIDQwIiBhcmlhLWhpZGRlbj0idHJ1ZSI+PHJlY3QgZmlsbD0iIzg0ZTVjYiIgd2lkdGg9IjQwIiBoZWlnaHQ9IjQwIiByeD0iMTIiLz48cGF0aCBkPSJNOCAyMVY5bDkgNWg2bDktNXYxMnEwIDExLTEyIDExVDggMjEiIGZpbGw9IiMxNDIyMzgiLz48cGF0aCBkPSJNMTUgMjF2Mm0xMC0ydjIiIHN0cm9rZT0iIzg0ZTVjYiIgc3Ryb2tlLXdpZHRoPSIzIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48L3N2Zz4=") center/contain no-repeat;
+}
+.login-card { border-radius: 22px; max-width: 460px; }
+.login-card input { font-size: 16px; }
+.btn-primary, .tab.active { color: #0c2225; font-weight: 700; }
+.btn-primary:hover:not(:disabled) { color: #0c2225; }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.card, .grid-2 > *, .kpi-card, .topbar-left, .topbar-actions { min-width: 0; }
+.activity { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.activity > div { padding: 14px; border-radius: 12px; background: var(--bg); }
+.activity strong { display: block; color: var(--primary); font-size: 22px; margin: 4px 0; }
+.activity .muted { display: block; }
+#activity-sample { margin: 8px 0 0; }
+@media (max-width: 720px) {
+  .activity, .grid-2 { grid-template-columns: minmax(0,1fr); }
+  .activity > div { padding: 10px 12px; }
+  .activity strong { display: inline; margin-left: 10px; font-size: 18px; }
+  .tabs { overflow-x: auto; flex-wrap: nowrap; }
+  .tab { flex: 0 0 auto; white-space: nowrap; }
+  .tab, .btn { min-height: 44px; }
+  .topbar-actions, .card-head { flex-wrap: wrap; }
+  .app-shell { padding: 14px 12px 32px; overflow-wrap: anywhere; }
+  .login-card { padding: 24px 20px; }
+  .toast { max-width: calc(100vw - 40px); }
+}

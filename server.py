@@ -241,6 +241,28 @@ def create_app(
         data = await asyncio.to_thread(collectors.collect_config_summary, resolved_bot_dir)
         return web.json_response(data)
 
+    async def api_activity(request: web.Request) -> web.Response:
+        # Count known log markers on the host. Never send log strings to this card.
+        rc, output, _ = await collectors._run_cmd(
+            'journalctl', '-u', 'gmn-bot.service', '-n', '400', '--no-pager', '-o', 'cat',
+            timeout=6.0,
+        )
+        if rc != 0:
+            return web.json_response({'error': 'journal_unavailable'}, status=503)
+        lines = [line for line in output.splitlines() if line and not line.startswith('-- ')]
+        markers = {
+            'vision': '[Vision answer]', 'vision_failed': '[Vision candidate failed]',
+            'ocr': '[Vision fallback] local OCR', 'sent': '[TTS sent]',
+            'unconfirmed': '[TTS unconfirmed]', 'unavailable': '[TTS unavailable]',
+        }
+        counts = {key: sum(line.startswith(tag) for line in lines) for key, tag in markers.items()}
+        for verdict in ('allow', 'skip'):
+            counts[verdict] = sum(
+                line.startswith('[Decision chime]:') and line.rstrip().endswith('-> ' + verdict)
+                for line in lines
+            )
+        return web.json_response({'sample': len(lines), 'counts': counts})
+
     async def api_logs(request: web.Request) -> web.Response:
         unit_key = request.query.get('unit', 'gmn-bot')
         raw_lines = request.query.get('lines', '120')
@@ -317,6 +339,7 @@ def create_app(
     app.router.add_get('/api/overview', api_overview)
     app.router.add_get('/api/autonomy', api_autonomy)
     app.router.add_get('/api/config', api_config)
+    app.router.add_get('/api/activity', api_activity)
     app.router.add_get('/api/logs', api_logs)
     app.router.add_post('/api/services/{unit}/restart', api_service_restart)
     app.router.add_get('/api/qqmusic/status', api_qq_status)

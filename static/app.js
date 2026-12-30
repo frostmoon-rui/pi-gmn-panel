@@ -569,7 +569,42 @@ async function loadQQMusic() {
   renderQQStatus(data);
 }
 
+let activityRequest = 0;
+async function loadActivity() {
+  const request = ++activityRequest;
+  const list = $('activity-counts');
+  const note = $('activity-sample');
+  list.textContent = '';
+  note.textContent = 'Reading recent events…';
+  try {
+    const {sample, counts} = await apiFetch('/api/activity');
+    if (request !== activityRequest) return;
+    const rows = [
+      ['Vision replies', counts.vision, 'Failed attempts', counts.vision_failed, 'Local OCR', counts.ocr],
+      ['Voice receipts', counts.sent, 'Unconfirmed', counts.unconfirmed, 'Unavailable', counts.unavailable],
+      ['Chime decisions', counts.allow + counts.skip, 'Allowed', counts.allow, 'Skipped', counts.skip],
+    ];
+    for (const [title, value, a, av, b, bv] of rows) {
+      const row = document.createElement('div');
+      const number = document.createElement('strong');
+      const details = document.createElement('span');
+      details.className = 'muted';
+      number.textContent = value;
+      details.textContent = a + ' ' + av + ' · ' + b + ' ' + bv;
+      row.append(title, number, details);
+      list.append(row);
+    }
+    const summary = Object.values(counts).some(Boolean)
+      ? 'Counts are events, not unique messages.'
+      : 'No matching events in this sample.';
+    note.textContent = 'Recent log lines: ' + sample + ' · ' + summary + ' · ' + new Date().toLocaleTimeString();
+  } catch {
+    if (request === activityRequest) note.textContent = 'Journal unavailable. Refresh to retry.';
+  }
+}
+
 async function loadAutonomy() {
+  void loadActivity();
   const data = await apiFetch('/api/autonomy');
   renderAutonomy(data);
 }
