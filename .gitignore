@@ -11,3 +11,7 @@ backups/
 *.sqlite3-wal
 *.sqlite3-shm
 .DS_Store
+
+ha-credential
+.pending-*
+authorized_music/

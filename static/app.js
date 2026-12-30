@@ -72,6 +72,9 @@ async function apiFetch(url, options = {}) {
 }
 
 function showLogin() {
+  $('ha-save').reset();
+  $('ha-items').replaceChildren();
+  $('music-items').replaceChildren();
   stopQrPolling();
   $('app-view').classList.add('hidden');
   $('login-view').classList.remove('hidden');
@@ -626,7 +629,48 @@ async function loadConfig() {
   renderConfig(data);
 }
 
+async function manage(path, data) {
+  try {
+    const options = data instanceof FormData ? { body: data } :
+      { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
+    await apiFetch('/api/' + path, { method: 'POST', ...options });
+    showToast('Done');
+    await loadControls();
+    return true;
+  } catch (error) {
+    showToast(error.message);
+    return false;
+  }
+}
+
+async function loadControls() {
+  await Promise.all(['ha', 'music'].map(async key => {
+    const home = key === 'ha';
+    const items = $(key + '-items');
+    const status = $(key + '-status');
+    items.replaceChildren();
+    try {
+      const data = await apiFetch(home ? '/api/ha/overview' : '/api/music-library');
+      status.textContent = home ? (data.configured ? 'Connected' : 'No credential saved') : data.count + ' tracks';
+      for (const item of home ? data.entities : data.tracks) {
+        const title = home ? item.entity_id + ' · ' + item.state : item.title + ' · ' + item.creator;
+        const row = el('div', { className: 'control-row' }, el('span', { text: title }));
+        for (const action of home ? item.services : ['Delete']) {
+          row.append(el('button', { className: 'btn btn-ghost', text: action.replaceAll('_', ' '),
+            onclick: () => openConfirm(action, title, () => home ?
+              manage('ha/call', { entity_id: item.entity_id, service: action }) :
+              manage('music-library/delete', { filename: item.filename })) }));
+        }
+        items.append(row);
+      }
+    } catch (error) {
+      status.textContent = 'Unavailable. Check Access and server configuration.';
+    }
+  }));
+}
+
 async function refreshActiveTab() {
+  if (state.activeTab === 'controls') return loadControls();
   try {
     if (state.activeTab === 'overview') await loadOverview();
     else if (state.activeTab === 'qqmusic') await loadQQMusic();
@@ -640,6 +684,19 @@ async function refreshActiveTab() {
 
 /* ---------- Events ---------- */
 function bindEvents() {
+  $('ha-save').onsubmit = event => {
+    event.preventDefault();
+    const token = event.target.elements.token.value;
+    event.target.reset();
+    manage('ha/token', { token });
+  };
+  $('ha-clear').onclick = () => openConfirm('Remove credential', 'Disconnect Home Assistant?',
+    () => manage('ha/token', { clear: true }));
+  $('music-save').onsubmit = async event => {
+    event.preventDefault();
+    const form = event.target;
+    if (await manage('music-library/upload', new FormData(form))) form.reset();
+  };
   $('login-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const errBox = $('login-error');

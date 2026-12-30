@@ -495,3 +495,7 @@ body { background: radial-gradient(ellipse at top left, #18374a 0, var(--bg) 52%
   .login-card { padding: 24px 20px; }
   .toast { max-width: calc(100vw - 40px); }
 }
+
+#tab-controls form, .control-row { display: flex; flex-wrap: wrap; gap: .6rem; margin-block: .85rem; align-items: center; }
+#tab-controls input { min-width: 0; max-width: 100%; flex: 1 1 12rem; }
+.control-row span { flex: 1 1 11rem; overflow-wrap: anywhere; }

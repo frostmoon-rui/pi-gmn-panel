@@ -17,6 +17,7 @@ from typing import Any
 from aiohttp import web
 
 import collectors
+import protected_routes
 from qqmusic_login import QQMusicQRManager
 
 PANEL_DIR = Path(__file__).resolve().parent
@@ -116,7 +117,7 @@ def create_app(
         auth_header = request.headers.get('Authorization', '')
         if auth_header.startswith('Bearer '):
             supplied = auth_header[7:].strip()
-            if supplied and hmac.compare_digest(supplied, panel_password):
+            if supplied and hmac.compare_digest(supplied.encode(), panel_password.encode()):
                 return True, None, True
         cookie = request.cookies.get(SESSION_COOKIE)
         session = signer.verify(cookie)
@@ -135,7 +136,9 @@ def create_app(
                 )
             if request.method not in {'GET', 'HEAD', 'OPTIONS'} and not is_bearer:
                 header_csrf = request.headers.get('X-CSRF-Token', '')
-                if not csrf_token or not hmac.compare_digest(header_csrf, csrf_token):
+                if (not csrf_token or not header_csrf.isascii()
+                        or len(request.headers.getall('X-CSRF-Token', [])) != 1
+                        or not hmac.compare_digest(header_csrf, csrf_token)):
                     return web.json_response(
                         {'error': 'csrf_invalid', 'message': 'CSRF token validation failed; reload the page and try again'},
                         status=403,
@@ -348,12 +351,15 @@ def create_app(
     app.router.add_post('/api/qqmusic/qr/switch', api_qq_qr_switch)
     app.router.add_post('/api/qqmusic/qr/stop', api_qq_qr_stop)
     app.router.add_get('/api/qqmusic/qr/image', api_qq_qr_image)
+    protected_routes.install(app)
     return app
 
 
 def main() -> None:
     bind = os.environ.get('GMN_PANEL_BIND', '127.0.0.1')
     port = int(os.environ.get('GMN_PANEL_PORT', '8790'))
+    if os.getenv('GMN_ACCESS_ISSUER') and bind not in ('127.0.0.1', '::1'):
+        raise RuntimeError('Access-protected deployments require a loopback bind')
     app = create_app()
     print(f'[GMN Panel] Listening on http://{bind}:{port}', flush=True)
     web.run_app(app, host=bind, port=port, print=None)
