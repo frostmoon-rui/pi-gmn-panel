@@ -33,41 +33,54 @@ set -a && . /etc/gmn-panel.env && set +a
 .venv/bin/python server.py
 ```
 
-By default, `server.py` binds to `127.0.0.1:8790`. Publish remotely through a **Cloudflare Tunnel** protected by **Cloudflare Access** (Zero Trust) rather than exposing port `8790` directly to the public internet.
+## Stage 4: Loopback cutover behind Cloudflare Access
+
+By default, `server.py` binds to `127.0.0.1:8790`. Publish remotely through a **Cloudflare Tunnel** protected by **Cloudflare Access** (Zero Trust) rather than exposing port `8790` directly to the LAN or public internet:
+
+1. Create a Cloudflare Access self-hosted application covering the panel's full domain and all paths, restricted to approved operators with no Bypass rule, then point the local Cloudflare Tunnel hostname to `http://127.0.0.1:8790` without router port forwarding.
+2. Verify in an incognito browser that unauthenticated visits are blocked by Cloudflare Access and that authenticated visits reach the second-layer panel login.
+3. Ensure `/etc/gmn-panel.env` is a regular file (not a symlink) with strict permissions (`0600`), keep a rollback copy (`umask 077`), set `GMN_PANEL_BIND="127.0.0.1"` and `GMN_PANEL_PORT="8790"`, and restart `gmn-panel`. Confirm `http://127.0.0.1:8790/api/auth/status` responds on localhost while direct LAN connections to `:8790` are refused. (`server.py` also refuses to start if `GMN_ACCESS_ISSUER` is configured with a non-loopback bind.)
+4. Optionally set `GMN_PANEL_SSH_URL` to an HTTPS Cloudflare Access browser-rendered SSH application URL (for example `https://ssh.example.org`). `server.py` validates the URL strictly (`https` scheme, no userinfo/whitespace/control characters) and returns it **only after panel authentication** (`/api/auth/login` and `/api/auth/status`) so direct SSH links stay off public websites.
 
 ## Systemd deployment
 
 A hardened template is included at [`systemd/gmn-panel.service`](systemd/gmn-panel.service) using a dedicated `gmn` service account and `EnvironmentFile=/etc/gmn-panel.env`. Adjust `User`/`Group`, polkit restart permissions, and optional `docker` / `systemd-journal` group membership to match your host policy.
 
-## Home and authorized audio (disabled by default)
+## Stage 5: Home and authorized audio (disabled by default)
 
 Publish the whole panel through a local Cloudflare Tunnel with an Access policy
-restricted to approved operators. Use a loopback bind. Do not expose the origin
-to the LAN. Configure these variables in the private environment file:
+restricted to approved operators. Use a loopback bind (`127.0.0.1` or `::1`).
+Do not expose the origin to the LAN. Configure these variables in the private
+`/etc/gmn-panel.env` file (see [`gmn-panel.env.example`](gmn-panel.env.example)):
 
-- `GMN_PANEL_ORIGIN` is the exact public HTTPS origin without a trailing slash.
-- `GMN_ACCESS_ISSUER` is the team's HTTPS issuer on cloudflareaccess.com.
-- `GMN_ACCESS_AUDIENCE` is the Access application audience tag.
+- `GMN_PANEL_ORIGIN` is the exact public HTTPS origin without a trailing slash (for example `https://panel.example.org`).
+- `GMN_ACCESS_ISSUER` is the team's HTTPS issuer on `cloudflareaccess.com` (for example `https://your-team.cloudflareaccess.com`).
+- `GMN_ACCESS_AUDIENCE` is the Access application audience (`AUD`) tag.
+- `GMN_PANEL_CONTROLS=1` (optional staged-rollout switch on host overlays that also gate Stage 5 behind an explicit master toggle): enable it **last** after completing Stage 4 and configuring the directories/allowlists below; remove it and restart `gmn-panel` to disable writes without restarting the Bot. (In this public reference implementation, `protected_routes.py` keeps the routes unavailable until loopback transport, valid Access verification, and the dedicated storage directories are configured.)
 
 The six routes below require a loopback transport, a signed, current RS256
 [Access assertion](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
-and a panel session. The panel obtains public signing keys from the configured
-issuer. Missing configuration or failed validation denies access. All four
-writes require X-CSRF-Token plus matching Origin or Referer. If both are sent,
-both must match. Authorization headers are rejected on all six routes.
-An existing API bearer credential cannot perform these operations.
+(`Cf-Access-Jwt-Assertion`), and a panel session cookie. The panel obtains
+public signing keys from the configured issuer. Missing configuration or failed
+validation denies access. All four writes additionally require `X-CSRF-Token`
+plus matching `Origin` or `Referer` (if both are sent, both must match).
+**Bearer rejection policy:** `Authorization: Bearer ...` headers are rejected
+with HTTP `403` on all six protected routes (both reads and writes); an API
+bearer credential cannot inspect or invoke Home Assistant or the audio library.
 
 ### Home Assistant
 
 Set `GMN_HA_SECRET_DIR` to a separate existing POSIX directory outside all
-repositories, owned by the service user with mode 0700. Set `GMN_HA_ENTITIES`
+repositories, owned by the service user with mode `0700`. Set `GMN_HA_ENTITIES`
 to a comma-separated list of at most 32 explicitly approved entity IDs.
-Lights, fans, switches and input booleans support on, off and toggle. Climate
-devices support on and off. No scripts or arbitrary service data are accepted.
-The only target is Home Assistant on localhost port 8123. No redirects or
-environment proxies are used. Verify Access before manually entering a
-least-privilege credential under **Home & Library**. Storage is atomic, mode
-0600. Keep the directory out of backups and never put the credential in Git.
+Lights, fans, switches and input booleans support `turn_on`, `turn_off` and
+`toggle`. Climate devices support `turn_on` and `turn_off`. No scripts or
+arbitrary service data are accepted. The only target is Home Assistant on
+`localhost:8123`; redirects and environment proxies are disabled. Verify
+Cloudflare Access before manually entering a fresh least-privilege credential
+under **Home & Library**—**do not migrate or copy any legacy `.ha_token` file**.
+Storage is atomic with mode `0600`; keep `GMN_HA_SECRET_DIR` out of backups
+and never commit credentials to Git.
 
 - GET `/api/ha/overview` returns approved entities and limited state labels.
 - POST `/api/ha/token` verifies and stores a token or clears it with the clear flag.
