@@ -28,6 +28,9 @@ SESSION_COOKIE = 'gmn_panel_session'
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 MAX_LOGIN_FAILS = 8
 LOGIN_WINDOW_SECONDS = 300
+MAX_TRACKED_IPS = 1024
+MAX_REVOKED_SESSIONS = 2048
+MAX_AUTH_JSON_BYTES = 4096
 
 ALLOWED_STATIC = {
     'index.html': ('text/html; charset=utf-8', STATIC_DIR / 'index.html'),
@@ -41,18 +44,45 @@ QQ_MGR_KEY = web.AppKey('qq_mgr', QQMusicQRManager)
 class SessionSigner:
     def __init__(self, secret_key: str) -> None:
         self._key = secret_key.encode('utf-8')
+        self._revoked: dict[str, int] = {}
+
+    def _prune_revoked(self, now: int) -> None:
+        expired = [jti for jti, exp in self._revoked.items() if exp < now]
+        for jti in expired:
+            self._revoked.pop(jti, None)
+        if len(self._revoked) >= MAX_REVOKED_SESSIONS:
+            # Discard all sessions rather than revalidate an unexpired revoked cookie.
+            self._key = secrets.token_bytes(32)
+            self._revoked.clear()
 
     def create(self) -> tuple[str, str]:
         csrf = secrets.token_urlsafe(24)
-        payload = json.dumps({'exp': int(time.time()) + SESSION_TTL_SECONDS, 'csrf': csrf}, separators=(',', ':'))
+        jti = secrets.token_hex(16)
+        payload = json.dumps(
+            {'exp': int(time.time()) + SESSION_TTL_SECONDS, 'csrf': csrf, 'jti': jti},
+            separators=(',', ':'),
+        )
         raw = base64.urlsafe_b64encode(payload.encode('utf-8')).decode('ascii')
         sig = hmac.new(self._key, raw.encode('ascii'), hashlib.sha256).hexdigest()
         return f'{raw}.{sig}', csrf
 
+    def revoke(self, token: str | None) -> None:
+        data = self.verify(token)
+        if not data:
+            return
+        jti = str(data.get('jti') or '')
+        exp = int(data.get('exp', 0))
+        now = int(time.time())
+        if jti and exp >= now:
+            self._prune_revoked(now)
+            self._revoked[jti] = exp
+
     def verify(self, token: str | None) -> dict[str, Any] | None:
-        if not token or '.' not in token:
+        if not token or len(token) > 4096 or '.' not in token:
             return None
         raw, sig = token.rsplit('.', 1)
+        if not raw.isascii() or not sig.isascii():
+            return None
         expected = hmac.new(self._key, raw.encode('ascii'), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected):
             return None
@@ -60,7 +90,11 @@ class SessionSigner:
             data = json.loads(base64.urlsafe_b64decode(raw.encode('ascii')).decode('utf-8'))
         except Exception:
             return None
-        if not isinstance(data, dict) or int(data.get('exp', 0)) < int(time.time()):
+        now = int(time.time())
+        if not isinstance(data, dict) or int(data.get('exp', 0)) < now:
+            return None
+        jti = str(data.get('jti') or '')
+        if jti and self._revoked.get(jti, 0) >= now:
             return None
         return data
 
@@ -70,21 +104,42 @@ class LoginRateLimiter:
         self._fails: dict[str, deque[float]] = defaultdict(deque)
 
     def _prune(self, ip: str, now: float) -> deque[float]:
-        q = self._fails[ip]
+        q = self._fails.get(ip)
+        if q is None:
+            return deque()
         while q and now - q[0] > LOGIN_WINDOW_SECONDS:
             q.popleft()
+        if not q:
+            self._fails.pop(ip, None)
         return q
+
+    def _sweep(self, now: float) -> None:
+        for ip in list(self._fails.keys()):
+            self._prune(ip, now)
+        while len(self._fails) >= MAX_TRACKED_IPS:
+            self._fails.pop(next(iter(self._fails)))
 
     def is_blocked(self, ip: str) -> bool:
         return len(self._prune(ip, time.monotonic())) >= MAX_LOGIN_FAILS
 
     def record_failure(self, ip: str) -> None:
         now = time.monotonic()
-        q = self._prune(ip, now)
+        if ip not in self._fails and len(self._fails) >= MAX_TRACKED_IPS:
+            self._sweep(now)
+        q = self._fails[ip]
+        while q and now - q[0] > LOGIN_WINDOW_SECONDS:
+            q.popleft()
         q.append(now)
 
     def reset(self, ip: str) -> None:
         self._fails.pop(ip, None)
+
+
+def _password_matches(supplied: str, expected: str) -> bool:
+    """Constant-time password check safe for arbitrary Unicode and independent of secret length."""
+    supplied_digest = hashlib.sha256(supplied.encode('utf-8', errors='surrogatepass')).digest()
+    expected_digest = hashlib.sha256(expected.encode('utf-8', errors='surrogatepass')).digest()
+    return hmac.compare_digest(supplied_digest, expected_digest)
 
 
 def _client_ip(request: web.Request) -> str:
@@ -100,12 +155,22 @@ def _is_https_request(request: web.Request) -> bool:
 
 def _safe_https_url(raw: str | None) -> str:
     value = (raw or '').strip()
-    if not value or len(value) > 256 or re.search(r'[\s\\"\'<>]', value):
+    if not value or len(value) > 256 or re.search(r'[\x00-\x20\x7f\\"\'<>]', value):
         return ''
-    parts = urlsplit(value)
-    if parts.scheme != 'https' or not parts.hostname or parts.username is not None or parts.password is not None:
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
         return ''
-    if not re.fullmatch(r'[a-z0-9.-]+', parts.hostname, re.IGNORECASE):
+    if port is not None and not (1 <= port <= 65535):
+        return ''
+    host = parts.hostname or ''
+    if parts.scheme != 'https' or not host or parts.username is not None or parts.password is not None:
+        return ''
+    if host.startswith('.') or host.endswith('.'):
+        return ''
+    labels = host.split('.')
+    if any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', lbl, re.IGNORECASE) for lbl in labels):
         return ''
     return value
 
@@ -132,7 +197,7 @@ def create_app(
         auth_header = request.headers.get('Authorization', '')
         if auth_header.startswith('Bearer '):
             supplied = auth_header[7:].strip()
-            if supplied and hmac.compare_digest(supplied.encode(), panel_password.encode()):
+            if supplied and len(supplied) <= 1024 and _password_matches(supplied, panel_password):
                 return True, None, True
         cookie = request.cookies.get(SESSION_COOKIE)
         session = signer.verify(cookie)
@@ -194,19 +259,33 @@ def create_app(
             body['ssh_url'] = ssh_url
         return web.json_response(body)
 
+    async def small_body(request):
+        data = bytearray()
+        async for chunk in request.content.iter_chunked(MAX_AUTH_JSON_BYTES + 1):
+            data.extend(chunk)
+            if len(data) > MAX_AUTH_JSON_BYTES:
+                break
+        return data
+
     async def auth_login(request: web.Request) -> web.Response:
         ip = _client_ip(request)
-        if limiter.is_blocked(ip):
+        if ip and limiter.is_blocked(ip):
             return web.json_response(
                 {'error': 'rate_limited', 'message': 'Too many failed sign-in attempts; try again in 5 minutes'},
                 status=429,
             )
+        if request.content_length is not None and request.content_length > MAX_AUTH_JSON_BYTES:
+            return web.json_response({'error': 'bad_request', 'message': 'Request body too large'}, status=413)
         try:
-            data = await request.json()
+            raw_body = await small_body(request)
+            if len(raw_body) > MAX_AUTH_JSON_BYTES:
+                return web.json_response({'error': 'bad_request', 'message': 'Request body too large'}, status=413)
+            data = json.loads(raw_body.decode('utf-8'))
         except Exception:
             return web.json_response({'error': 'bad_request', 'message': 'Malformed JSON request'}, status=400)
-        supplied = str(data.get('password') or '') if isinstance(data, dict) else ''
-        if not supplied or not hmac.compare_digest(supplied, panel_password):
+        raw_pwd = data.get('password') if isinstance(data, dict) else None
+        supplied = raw_pwd if isinstance(raw_pwd, str) else ''
+        if not supplied or len(supplied) > 1024 or not _password_matches(supplied, panel_password):
             limiter.record_failure(ip)
             return web.json_response({'error': 'invalid_password', 'message': 'Invalid panel password'}, status=401)
         limiter.reset(ip)
@@ -227,8 +306,28 @@ def create_app(
         return resp
 
     async def auth_logout(request: web.Request) -> web.Response:
+        cookie = request.cookies.get(SESSION_COOKIE)
+        session = signer.verify(cookie)
+        if session:
+            csrf_token = str(session.get('csrf') or '')
+            header_csrf = request.headers.get('X-CSRF-Token', '')
+            if (csrf_token and header_csrf.isascii()
+                    and len(request.headers.getall('X-CSRF-Token', [])) == 1
+                    and hmac.compare_digest(header_csrf, csrf_token)):
+                signer.revoke(cookie)
+            else:
+                return web.json_response(
+                    {'error': 'csrf_invalid', 'message': 'CSRF token validation failed; reload the page and try again'},
+                    status=403,
+                )
         resp = web.json_response({'ok': True})
-        resp.del_cookie(SESSION_COOKIE, path='/')
+        resp.del_cookie(
+            SESSION_COOKIE,
+            path='/',
+            httponly=True,
+            secure=_is_https_request(request),
+            samesite='Strict',
+        )
         return resp
 
     async def api_overview(request: web.Request) -> web.Response:
@@ -321,21 +420,29 @@ def create_app(
 
     async def api_qq_qr_start(request: web.Request) -> web.Response:
         mode = 'qq'
-        try:
-            body = await request.json()
-            if isinstance(body, dict) and body.get('mode') in {'qq', 'wechat'}:
-                mode = body['mode']
-        except Exception:
-            pass
+        if request.content_length is None or request.content_length <= MAX_AUTH_JSON_BYTES:
+            try:
+                raw_body = await small_body(request)
+                if raw_body and len(raw_body) <= MAX_AUTH_JSON_BYTES:
+                    body = json.loads(raw_body.decode('utf-8'))
+                    if isinstance(body, dict) and body.get('mode') in {'qq', 'wechat'}:
+                        mode = body['mode']
+            except Exception:
+                pass
         res = await asyncio.to_thread(qq_mgr.start_qr, mode)
         return web.json_response(res)
 
     async def api_qq_qr_switch(request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-            mode = body.get('mode', 'qq') if isinstance(body, dict) else 'qq'
-        except Exception:
-            mode = 'qq'
+        mode = 'qq'
+        if request.content_length is None or request.content_length <= MAX_AUTH_JSON_BYTES:
+            try:
+                raw_body = await small_body(request)
+                if raw_body and len(raw_body) <= MAX_AUTH_JSON_BYTES:
+                    body = json.loads(raw_body.decode('utf-8'))
+                    if isinstance(body, dict) and body.get('mode') in {'qq', 'wechat'}:
+                        mode = body['mode']
+            except Exception:
+                pass
         res = await asyncio.to_thread(qq_mgr.switch_mode, mode)
         return web.json_response(res, status=200 if res.get('ok') else 409)
 

@@ -33,7 +33,7 @@ class ControlTests(AioHTTPTestCase):
         keys = patch('jwt.PyJWKClient')
         self.addCleanup(keys.stop)
         keys.start().return_value.get_signing_key_from_jwt.return_value.key = self.key.public_key()
-        with patch.dict(os.environ, GMN_ACCESS_ISSUER=issuer, GMN_ACCESS_AUDIENCE='test',
+        with patch.dict(os.environ, GMN_PANEL_CONTROLS='1', GMN_ACCESS_ISSUER=issuer, GMN_ACCESS_AUDIENCE='test',
                         GMN_PANEL_ORIGIN=self.origin, AUTHORIZED_MUSIC_DIR=str(self.music),
                         GMN_HA_SECRET_DIR=str(self.root), GMN_HA_ENTITIES='light.fixture'):
             return server.create_app(password=self.password, qr_manager=MagicMock())
@@ -163,3 +163,90 @@ class ControlTests(AioHTTPTestCase):
         with self.assertRaises((ValueError, OSError)):
             library.library(link)
         self.assertEqual(outside.read_text(), '[]')
+
+    async def test_switch_off_blocks_writes_even_for_verified_session(self):
+        with patch.dict(os.environ, GMN_PANEL_CONTROLS='0', AUTHORIZED_MUSIC_DIR=str(self.music)):
+            app = server.create_app(password=self.password, qr_manager=MagicMock())
+        from aiohttp.test_utils import TestClient, TestServer
+        with patch.object(routes.Access, 'verify', return_value=True), \
+                patch.object(routes, '_source', return_value=True):
+            async with TestClient(TestServer(app)) as client:
+                login = await client.post('/api/auth/login', json={'password': self.password})
+                h = {'X-CSRF-Token': (await login.json())['csrf_token'],
+                     'Cf-Access-Jwt-Assertion': 'mock'}
+                self.assertEqual((await client.get('/api/music-library', headers=h)).status, 200)
+                for name in ('ha/token', 'ha/call', 'music-library/upload', 'music-library/delete'):
+                    self.assertEqual((await client.post('/api/'+name, headers=h)).status, 403)
+
+    async def test_logout_requires_csrf_and_revokes_replayed_session(self):
+        h = await self.headers()
+        cookie = next(c for c in self.client.session.cookie_jar if c.key == server.SESSION_COOKIE)
+        path = '/api/auth/logout'
+        self.assertEqual((await self.client.post(path)).status, 403)
+        self.assertEqual((await self.client.post(path, headers=h)).status, 200)
+        status = await self.client.get('/api/auth/status', cookies={cookie.key: cookie.value})
+        self.assertFalse((await status.json())['authenticated'])
+
+    async def test_duplicate_authorization_headers(self):
+        h = await self.headers()
+        for key in h:
+            headers = list(h.items()) + [(key, h[key])]
+            response = await self.client.post('/api/music-library/delete', headers=headers,
+                                              json={'filename': 'sample.wav'})
+            self.assertEqual(response.status, 403)
+
+    async def test_multipart_checks_raw_file_and_limits(self):
+        h = await self.headers()
+        path = '/api/music-library/upload'
+        for name in ['/sample.wav', 'a\\b.wav', 'x%2Fsample.wav', 'x%5Csample.wav', 'sample.exe']:
+            form = aiohttp.FormData(quote_fields=False)
+            form.add_field('file', b'x', filename=name)
+            form.add_field('title', 'Example')
+            self.assertEqual((await self.client.post(path, headers=h, data=form)).status, 400, name)
+        with patch.object(routes, 'AUDIO_LIMIT', 3):
+            form = aiohttp.FormData()
+            form.add_field('file', b'xxxx', filename='sample.wav')
+            form.add_field('title', 'Example')
+            self.assertEqual((await self.client.post(path, headers=h, data=form)).status, 400)
+        self.assertEqual(list(self.music.iterdir()), [])
+
+    async def test_untrusted_claims_rejected_before_key_lookup(self):
+        with patch.dict(os.environ, GMN_ACCESS_ISSUER=self.claims['iss'],
+                        GMN_ACCESS_AUDIENCE=self.claims['aud'], GMN_PANEL_ORIGIN=self.origin):
+            access = routes.Access()
+        access.keys = MagicMock()
+        for fields in [{'iat': False}, {'exp': 1}, {'aud': ['unknown']}, {'iss': 'invalid'}]:
+            self.assertFalse(access.verify(jwt.encode(self.claims | fields, self.key, algorithm='RS256')))
+        access.keys.get_signing_key_from_jwt.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX directory modes')
+    def test_credential_owner_modes_and_symlink_directory(self):
+        f = self.root / routes.SECRET
+        f.write_text(secrets.token_urlsafe(32))
+        f.chmod(0o640)
+        with self.assertRaises(ValueError):
+            routes._credential(self.root)
+        f.chmod(0o600)
+        linked = self.music / 'linked'
+        linked.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises((ValueError, OSError)):
+            routes._credential(linked)
+        self.assertIsNotNone(routes._credential(self.root))
+
+    def test_bounded_revocation_does_not_revalidate_old_cookie(self):
+        s = server.SessionSigner(secrets.token_hex(24))
+        with patch.object(server, 'MAX_REVOKED_SESSIONS', 1):
+            first, _ = s.create()
+            second, _ = s.create()
+            s.revoke(first)
+            s.revoke(second)
+            self.assertIsNone(s.verify(first))
+            self.assertIsNone(s.verify(second))
+
+    def test_unicode_metadata_and_strict_urls(self):
+        self.assertEqual(library._label('e\u0301'), '\u00e9')
+        for value in ('a\u202ex', 'a\u2066x', 'a\x7f'):
+            with self.assertRaises(ValueError):
+                library._label(value)
+        for url in ('https://[', 'https://example.com:65536', 'http://host.example'):
+            self.assertEqual(server._safe_https_url(url), '')

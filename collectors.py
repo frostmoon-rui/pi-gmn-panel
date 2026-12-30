@@ -11,10 +11,11 @@ import shutil
 import sqlite3
 import tempfile
 import urllib.request
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 BEIJING = timezone(timedelta(hours=8))
 
@@ -48,12 +49,19 @@ LOG_UNITS = {
 SECRET_KEY_MARKERS = ('KEY', 'TOKEN', 'SECRET', 'PASS', 'COOKIE', 'AUTH', 'CREDENTIAL', 'CODE', 'PSK')
 
 REDACT_PATTERNS = (
+    re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----'),
     re.compile(r'AIza[0-9A-Za-z_-]{20,}'),
     re.compile(r'\bsk-(?:proj-|ant-)?[0-9A-Za-z_-]{16,}'),
     re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}'),
     re.compile(r'\bgithub_pat_[0-9A-Za-z_]{20,}'),
-    re.compile(r'(?i)(Bearer\s+)[0-9A-Za-z._~+/-]{12,}'),
-    re.compile(r'(?i)((?:qqmusic_key|qm_keyst|p_skey|skey|api_key|token|secret|password)\s*[=:]\s*)[^\s,;\"\'&]+'),
+    re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
+    re.compile(r'(?i)(Bearer(?:\s+|%20|\+))[0-9A-Za-z._~+/=-]{12,}'),
+    re.compile(
+        r'(?i)((?:qqmusic_key|qm_keyst|p_skey|skey|gmn_panel_session|cf-access-jwt-assertion|'
+        r'access_token|refresh_token|client_secret|api_key|apikey|auth_token|token|secret|password|passwd|pwd)'
+        r'[\"\']?\s*(?:[=:]|%3[dD]|%3[aA])\s*(?:\\?[\"\'])?)'
+        r'[^\s,;\"\'&\\<>}\]]+'
+    ),
 )
 
 SAFE_GROUP_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
@@ -95,7 +103,7 @@ def _read_json(path: Path, default: Any = None) -> Any:
 @contextmanager
 def _open_ro_sqlite(path: Path):
     """Yield a read-only SQLite connection; snapshot-copies WAL DBs into PrivateTmp when dir is read-only."""
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         yield None
         return
     conn = None
@@ -108,16 +116,14 @@ def _open_ro_sqlite(path: Path):
             conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
         except sqlite3.OperationalError:
             if conn is not None:
-                try:
+                with suppress(sqlite3.Error):
                     conn.close()
-                except sqlite3.Error:
-                    pass
                 conn = None
             tmp_dir = tempfile.TemporaryDirectory(prefix='gmn-rodb-')
             dst = Path(tmp_dir.name) / path.name
             shutil.copy2(path, dst)
             wal = Path(f'{path}-wal')
-            if wal.is_file() and wal.stat().st_size <= 32 * 1024 * 1024:
+            if not wal.is_symlink() and wal.is_file() and wal.stat().st_size <= 32 * 1024 * 1024:
                 shutil.copy2(wal, Path(f'{dst}-wal'))
             conn = sqlite3.connect(str(dst), timeout=2.0)
             conn.row_factory = sqlite3.Row
@@ -127,15 +133,15 @@ def _open_ro_sqlite(path: Path):
         yield None
     finally:
         if conn is not None:
-            try:
+            with suppress(sqlite3.Error):
                 conn.close()
-            except sqlite3.Error:
-                pass
         if tmp_dir is not None:
-            tmp_dir.cleanup()
+            with suppress(OSError):
+                tmp_dir.cleanup()
 
 
 async def _run_cmd(*args: str, timeout: float = 5.0) -> tuple[int, str, str]:
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -148,7 +154,19 @@ async def _run_cmd(*args: str, timeout: float = 5.0) -> tuple[int, str, str]:
             stdout.decode('utf-8', errors='replace'),
             stderr.decode('utf-8', errors='replace'),
         )
+    except asyncio.CancelledError:
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(Exception):
+                await proc.wait()
+        raise
     except (OSError, asyncio.TimeoutError) as err:
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(Exception):
+                await proc.wait()
         return 1, '', str(err)
 
 
@@ -344,11 +362,30 @@ async def collect_napcat_status() -> dict[str, Any]:
         return {'connected': False, 'online': False, 'error': type(err).__name__}
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, 'Redirects disabled', headers, fp)
+
+
+def _local_http_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
+def _is_loopback_http_url(raw_url: str) -> bool:
+    parts = urlsplit(raw_url)
+    return parts.scheme in {'http', 'https'} and (parts.hostname or '').lower() in {'127.0.0.1', 'localhost', '::1'}
+
+
 def collect_food_map_summary() -> dict[str, Any]:
     try:
+        if not _is_loopback_http_url(FOOD_MAP_URL):
+            return {'available': False, 'total': 0, 'error': 'NonLoopbackFoodMapUrl'}
         req = urllib.request.Request(FOOD_MAP_URL, headers={'Accept': 'application/json'})
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
-            payload = json.loads(resp.read().decode('utf-8'))
+        with _local_http_opener().open(req, timeout=2.0) as resp:
+            raw = resp.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError('Food map response exceeded 1 MiB')
+            payload = json.loads(raw.decode('utf-8'))
         foods = payload.get('foods') if isinstance(payload, dict) else []
         by_source: dict[str, int] = {}
         cities: set[str] = set()
@@ -395,7 +432,7 @@ async def collect_home_assistant(ha_dir: Path = HA_DIR) -> dict[str, Any]:
         req = urllib.request.Request('http://127.0.0.1:8123/manifest.json', headers={'Accept': 'application/json'})
 
         def _probe():
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
+            with _local_http_opener().open(req, timeout=2.0) as resp:
                 return resp.status == 200
 
         http_ok = await asyncio.to_thread(_probe)
@@ -622,6 +659,22 @@ def collect_autonomy_and_usage(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
     }
 
 
+def _sanitize_config_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in value.items():
+            if is_secret_key(k):
+                sanitized[str(k)] = 'Configured (hidden)' if v else 'Not set'
+            else:
+                sanitized[str(k)] = _sanitize_config_value(v)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_config_value(item) for item in value]
+    if isinstance(value, str):
+        return redact_text(value)
+    return value
+
+
 def collect_config_summary(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
     raw_settings = _read_json(bot_dir / 'local_settings.json', {}) or {}
     safe_settings: list[dict[str, Any]] = []
@@ -629,7 +682,7 @@ def collect_config_summary(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
         if is_secret_key(k):
             safe_settings.append({'key': k, 'value': 'Configured (hidden)' if v else 'Not set', 'redacted': True})
         else:
-            safe_settings.append({'key': k, 'value': v, 'redacted': False})
+            safe_settings.append({'key': k, 'value': _sanitize_config_value(v), 'redacted': False})
 
     admins = _read_json(bot_dir / 'admins.json', {}) or {}
     whitelist = _read_json(bot_dir / 'whitelist.json', []) or []
@@ -678,13 +731,13 @@ async def collect_logs(unit_key: str, lines: int = 120, query: str = '') -> dict
         'journalctl', '-u', unit, '-n', str(lines), '--no-pager', '-o', 'short-iso',
         timeout=6.0,
     )
-    raw_lines = out.splitlines() if rc == 0 else [err or 'journalctl unavailable']
+    raw_text = redact_text(out) if rc == 0 else redact_text(err or 'journalctl unavailable')
+    raw_lines = raw_text.splitlines()
     needle = query.strip().lower()
     filtered = []
     for line in raw_lines:
-        clean = redact_text(line)
-        if not needle or needle in clean.lower():
-            filtered.append(clean)
+        if not needle or needle in line.lower():
+            filtered.append(line)
     return {
         'unit': unit,
         'unit_key': unit_key,

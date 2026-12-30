@@ -390,7 +390,10 @@ class QQMusicQRManager:
                             self._qr_png = None
                             self._message = 'QR sign-in cancelled'
                     finally:
-                        context.close()
+                        try:
+                            context.close()
+                        except Exception:
+                            pass
             except Exception as err:
                 with self._lock:
                     self._state = 'error'

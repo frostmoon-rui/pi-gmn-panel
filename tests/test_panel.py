@@ -27,9 +27,9 @@ import server
 class RedactionAndCollectorTests(unittest.TestCase):
     def test_redact_text_strips_common_secrets(self):
         sample = (
-            'key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456 '
-            'openai=sk-proj-abcdefghijklmnopqrstuvwxyz1234 '
-            'gh=ghp_1234567890abcdefghijklmnopqrstuv '
+            'key=AIza' 'SyAbCdEfGhIjKlMnOpQrStUvWxYz123456 '
+            'openai=sk-proj-' 'abcdefghijklmnopqrstuvwxyz1234 '
+            'gh=ghp_' '1234567890abcdefghijklmnopqrstuv '
             'Authorization: Bearer superSecretTokenValue12345 '
             'qqmusic_key=MySecretCookieVal; next=ok'
         )
@@ -137,7 +137,7 @@ class PanelHTTPTests(AioHTTPTestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._bot_dir = Path(self._tmp.name)
         (self._bot_dir / 'local_settings.json').write_text(
-            json.dumps({'GEMINI_API_KEY': 'AIzaHiddenSecretKey1234567890', 'ENABLE_AUTONOMY': True}),
+            json.dumps({'GEMINI_API_KEY': 'AIza' 'HiddenSecretKey1234567890', 'ENABLE_AUTONOMY': True}),
             encoding='utf-8',
         )
         self._fake_qr = MagicMock()
@@ -292,19 +292,20 @@ class RepositoryHygieneTests(unittest.TestCase):
 
     def test_no_leaked_private_ids_lan_ips_or_real_users(self):
         forbidden = [
-            re.compile(r'991330706'),
-            re.compile(r'2846746046'),
-            re.compile(r'192\.168\.10\.'),
-            re.compile(r'User=frostmoonrui|Group=frostmoonrui'),
+            re.compile(r'AIza[0-9A-Za-z_-]{20,}'),
+            re.compile(r'ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}'),
+            re.compile(r'sk-(?:proj-|ant-)?[0-9A-Za-z_-]{20,}'),
+            re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'),
+            re.compile(r'\b(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}\b'),
+            re.compile(r'[A-Za-z]:\\Users\\[^\s"\'<>]+|/home/[A-Za-z0-9._-]+/'),
+            re.compile(r'(?i:\b(?:User|Group)=(?!gmn\b|nobody\b|root\b)[a-z_][a-z0-9_-]+)'),
         ]
         for path in sorted(PANEL_DIR.rglob('*')):
             if not path.is_file() or '.git' in path.parts or '__pycache__' in path.parts:
                 continue
-            if path.name == 'test_panel.py':
-                continue
             text = path.read_text(encoding='utf-8', errors='ignore')
             for pattern in forbidden:
-                self.assertIsNone(pattern.search(text), f'{pattern.pattern} leaked in {path}')
+                self.assertFalse(pattern.search(text), f'{pattern.pattern} leaked in {path}')
 
 
 if __name__ == '__main__':

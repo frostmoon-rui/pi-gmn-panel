@@ -152,15 +152,16 @@ function renderOverview(data) {
     { label: `Disk / (${fmtBytes(host.disk.used_bytes)} / ${fmtBytes(host.disk.total_bytes)}, ${fmtBytes(host.disk.free_bytes)} free)`, pct: host.disk.used_pct },
   ];
   for (const m of meterItems) {
-    const fillCls = m.pct >= 85 ? 'meter-fill bad' : m.pct >= 70 ? 'meter-fill warn' : 'meter-fill';
+    const safePct = Math.min(100, Math.max(0, Number(m.pct) || 0));
+    const fillCls = safePct >= 85 ? 'meter-fill bad' : safePct >= 70 ? 'meter-fill warn' : 'meter-fill';
     meters.appendChild(
       el('div', { className: 'meter-row' }, [
         el('div', { className: 'meter-top' }, [
           el('span', { text: m.label }),
-          el('span', { className: 'mono', text: `${m.pct}%` }),
+          el('span', { className: 'mono', text: `${safePct}%` }),
         ]),
         el('div', { className: 'meter-bar' }, [
-          el('div', { className: fillCls, style: `width:${Math.min(100, Math.max(0, m.pct))}%` }),
+          el('div', { className: fillCls, style: `width:${safePct}%` }),
         ]),
       ])
     );
@@ -686,8 +687,19 @@ async function refreshActiveTab() {
 function setSshLink(url) {
   const link = $('nav-ssh-link');
   if (!link) return;
+  let safeHref = '';
   if (typeof url === 'string' && url.startsWith('https://')) {
-    link.href = url;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
+        safeHref = parsed.href;
+      }
+    } catch (_) {
+      safeHref = '';
+    }
+  }
+  if (safeHref) {
+    link.href = safeHref;
     link.classList.remove('hidden');
   } else {
     link.removeAttribute('href');

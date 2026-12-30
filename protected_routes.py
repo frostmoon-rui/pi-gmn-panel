@@ -1,8 +1,11 @@
 """Opt-in management routes for a loopback Cloudflare Tunnel origin."""
 import asyncio
+import errno
+import stat
 import os
 import json
 import re
+import time
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -64,16 +67,42 @@ class Access:
             self.keys = jwt.PyJWKClient(self.issuer + '/cdn-cgi/access/certs', timeout=4)
 
     def verify(self, assertion):
-        if not self.keys or not assertion or len(assertion) > 16384:
+        if not self.keys or not isinstance(assertion, str) or not assertion or len(assertion) > 16384:
+            return False
+        if not assertion.isascii() or assertion.count('.') != 2:
             return False
         try:
-            if jwt.get_unverified_header(assertion).get('alg') != 'RS256':
+            header = jwt.get_unverified_header(assertion)
+            if not isinstance(header, dict) or header.get('alg') != 'RS256':
+                return False
+            kid = header.get('kid')
+            if kid is not None and (not isinstance(kid, str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}', kid)):
+                return False
+            # Pre-check unverified claims before PyJWKClient performs any network JWKS lookup on unknown kid.
+            unverified = jwt.decode(
+                assertion,
+                options={'verify_signature': False, 'require': ['exp', 'iat', 'aud', 'iss']},
+            )
+            now = time.time()
+            if unverified.get('iss') != self.issuer:
+                return False
+            aud = unverified.get('aud')
+            aud_ok = (aud == self.audience) if isinstance(aud, str) else (
+                isinstance(aud, list) and self.audience in aud
+            )
+            if not aud_ok:
+                return False
+            exp = unverified.get('exp')
+            iat = unverified.get('iat')
+            if type(exp) is not int or type(iat) is not int or iat >= exp:
+                return False
+            if exp <= now - 30 or iat > now + 60:
                 return False
             key = self.keys.get_signing_key_from_jwt(assertion).key
             jwt.decode(assertion, key, algorithms=['RS256'], audience=self.audience,
                        issuer=self.issuer, options={'require': ['exp', 'iat', 'aud', 'iss']})
             return True
-        except (jwt.PyJWTError, OSError, ValueError, TypeError):
+        except (jwt.PyJWTError, OSError, ValueError, TypeError, OverflowError, RecursionError):
             return False
 
 
@@ -82,7 +111,7 @@ def _credential(directory, value=None):
         if os.name != 'posix':
             raise ValueError
         info = os.fstat(base[1])
-        if info.st_mode & 0o077 or info.st_uid != os.geteuid():
+        if stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
             raise ValueError
         if value:
             _write(base, SECRET, value.encode())
@@ -92,7 +121,7 @@ def _credential(directory, value=None):
                 _size(base, SECRET, 4096)
                 os.unlink(_leaf(base, SECRET), dir_fd=base[1])
                 return
-            return _read_file(base, SECRET, 4096).decode()
+            return _read_file(base, SECRET, 4096, private=True).decode()
         except FileNotFoundError:
             return None
 
@@ -118,9 +147,11 @@ async def _ha(token, path, data=None):
 
 async def _json(request):
     if (request.content_type != 'application/json' or request.content_length is None
-            or request.content_length > 8192 or 'Content-Encoding' in request.headers):
+            or request.content_length > 8192 or 'Content-Encoding' in request.headers
+            or 'Transfer-Encoding' in request.headers):
         raise ValueError
-    body = await request.json()
+    raw = await request.content.readexactly(request.content_length)
+    body = json.loads(raw.decode('utf-8'))
     if not isinstance(body, dict):
         raise ValueError
     return body
@@ -128,12 +159,22 @@ async def _json(request):
 
 async def _upload(request):
     if (request.content_length is None or request.content_length > AUDIO_LIMIT + 32768
-            or request.content_type != 'multipart/form-data' or 'Content-Encoding' in request.headers):
+            or request.content_type != 'multipart/form-data' or 'Content-Encoding' in request.headers
+            or 'Transfer-Encoding' in request.headers):
         raise ValueError
     fields = {}
     reader = await request.multipart()
+    parts_seen = 0
     async for part in reader:
-        if not isinstance(part, aiohttp.BodyPartReader):
+        parts_seen += 1
+        if parts_seen > 8 or not isinstance(part, aiohttp.BodyPartReader):
+            raise ValueError
+        # Reject paths before multipart parsing can silently strip components.
+        dispositions = part.headers.getall('Content-Disposition', [])
+        if (len(dispositions) != 1
+                or re.search(r'[/\\]|%2[fF]|%5[cC]|filename\s*\*', dispositions[0], re.I)
+                or len(re.findall(r'(?:^|;)\s*filename\s*=', dispositions[0], re.I)) > 1
+                or 'Content-Transfer-Encoding' in part.headers or 'Content-Encoding' in part.headers):
             raise ValueError
         key = part.name
         if key not in {'title', 'creator', 'aliases', 'license', 'file'} or key in fields:
@@ -142,13 +183,17 @@ async def _upload(request):
         payload = bytearray()
         while chunk := await part.read_chunk(65536):
             if len(payload) + len(chunk) > limit:
-                raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=len(payload) + len(chunk))
+                raise ValueError
             payload.extend(chunk)
         if key == 'file':
+            if not isinstance(part.filename, str) or not part.filename:
+                raise ValueError
             fields['filename'] = part.filename
             fields['file'] = payload
         else:
-            fields[key] = payload.decode()
+            fields[key] = payload.decode('utf-8')
+    if 'file' not in fields:
+        raise ValueError
     fields['aliases'] = [x.strip() for x in fields.get('aliases', '').split(',') if x.strip()]
     audio = fields.pop('file')
     return fields, audio
@@ -156,6 +201,7 @@ async def _upload(request):
 
 def install(app):
     access = Access()
+    controls = os.getenv('GMN_PANEL_CONTROLS') == '1'
     directory = os.getenv('AUTHORIZED_MUSIC_DIR', '')
     credentials = os.getenv('GMN_HA_SECRET_DIR', '')
     entities = {e.strip() for e in os.getenv('GMN_HA_ENTITIES', '').split(',') if e.strip()}
@@ -214,13 +260,17 @@ def install(app):
             claims = request.headers.getall('Cf-Access-Jwt-Assertion', [])
             if (request.remote not in {'127.0.0.1', '::1'} or len(claims) != 1
                     or 'Authorization' in request.headers
-                    or (request.method == 'POST' and not _source(request, access.origin))
+                    or (request.method not in {'GET', 'HEAD'} and not _source(request, access.origin))
                     or not await asyncio.to_thread(access.verify, claims[0])):
+                raise web.HTTPForbidden()
+            if request.method not in {'GET', 'HEAD'} and not controls:
                 raise web.HTTPForbidden()
             return web.json_response(await handle(request))
         except web.HTTPException as exc:
             return web.json_response({'error': exc.reason}, status=exc.status)
-        except (OSError, aiohttp.ClientError):
+        except (OSError, aiohttp.ClientError) as exc:
+            if getattr(exc, 'errno', None) in {errno.ENOTDIR, errno.ELOOP}:
+                return web.json_response({'error': 'Invalid storage configuration'}, status=400)
             return web.json_response({'error': 'Service unavailable'}, status=503)
         except (KeyError, TypeError, ValueError, AttributeError, AssertionError, RecursionError):
             return web.json_response({'error': 'Invalid request or storage configuration'}, status=400)

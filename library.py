@@ -1,5 +1,5 @@
 """Bounded, operator-authorized local audio storage."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -7,16 +7,25 @@ import re
 import secrets
 import stat
 from threading import Lock
+import unicodedata
 
 AUDIO_TYPES = frozenset({'.mp3', '.flac', '.ogg', '.wav', '.m4a', '.aac', '.opus'})
 AUDIO_LIMIT = 40 * 1024 * 1024
 INDEX_LIMIT = 2 * 1024 * 1024
 
 
+def _has_unsafe_unicode(value: str) -> bool:
+    return any(unicodedata.category(ch) in {'Cc', 'Cf'} for ch in value)
+
+
 def _audio_name(name):
-    if (not isinstance(name, str) or not re.fullmatch(r'[\w()-][\w ().-]{0,148}', name)
+    if not isinstance(name, str):
+        raise ValueError('Invalid audio filename')
+    name = unicodedata.normalize('NFC', name)
+    if (_has_unsafe_unicode(name)
+            or not re.fullmatch(r'[\w()-][\w ().-]{0,148}', name)
             or '..' in name or Path(name).suffix.lower() not in AUDIO_TYPES
-            or len(name.encode()) > 240
+            or len(name.encode('utf-8')) > 240
             or re.fullmatch(r'(?i)con|prn|aux|nul|com[0-9]|lpt[0-9]', name.split('.')[0].strip())):
         raise ValueError('Invalid audio filename')
     return name
@@ -67,12 +76,15 @@ def _size(base, name, limit):
     return _regular(os.stat(_leaf(base, name), dir_fd=base[1], follow_symlinks=False), limit)
 
 
-def _read_file(base, name, limit):
+def _read_file(base, name, limit, *, private=False):
     size = _size(base, name, limit)
     fd = os.open(_leaf(base, name), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
                  | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0), dir_fd=base[1])
     with os.fdopen(fd, 'rb') as stream:
-        if _regular(os.fstat(fd), limit) != size:
+        info = os.fstat(fd)
+        if private and (stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid()):
+            raise ValueError('Unsafe credential file')
+        if _regular(info, limit) != size:
             raise ValueError('File changed')
         data = stream.read(size + 1)
         if len(data) != size:
@@ -91,8 +103,12 @@ def _catalog(base):
 
 
 def _label(value, required=False):
-    if (not isinstance(value, str) or len(value) > 160 or (required and not value.strip())
-            or re.search(r'[/\\:\[\]\x00-\x1f]', value)):
+    if not isinstance(value, str):
+        raise ValueError('Invalid metadata')
+    value = unicodedata.normalize('NFC', value)
+    if (len(value) > 160 or (required and not value.strip())
+            or _has_unsafe_unicode(value)
+            or re.search(r'[/\\:\[\]\x00-\x1f\x7f]', value)):
         raise ValueError('Invalid metadata')
     return value.strip()
 
@@ -129,7 +145,8 @@ def _write(base, name, data, exclusive=False):
         if not exclusive:
             os.replace(tmp, target, src_dir_fd=fd, dst_dir_fd=fd)
     except BaseException:
-        os.unlink(tmp, dir_fd=fd)
+        with suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=fd)
         raise
 
 

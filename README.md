@@ -56,7 +56,7 @@ Do not expose the origin to the LAN. Configure these variables in the private
 - `GMN_PANEL_ORIGIN` is the exact public HTTPS origin without a trailing slash (for example `https://panel.example.org`).
 - `GMN_ACCESS_ISSUER` is the team's HTTPS issuer on `cloudflareaccess.com` (for example `https://your-team.cloudflareaccess.com`).
 - `GMN_ACCESS_AUDIENCE` is the Access application audience (`AUD`) tag.
-- `GMN_PANEL_CONTROLS=1` (optional staged-rollout switch on host overlays that also gate Stage 5 behind an explicit master toggle): enable it **last** after completing Stage 4 and configuring the directories/allowlists below; remove it and restart `gmn-panel` to disable writes without restarting the Bot. (In this public reference implementation, `protected_routes.py` keeps the routes unavailable until loopback transport, valid Access verification, and the dedicated storage directories are configured.)
+- `GMN_PANEL_CONTROLS=1` is now required for writes. Enable it last after validating the loopback listener, Access, directories and allowlists. Removing the switch and restarting the panel preserves protected reads. Upgrades without the switch fail closed.
 
 The six routes below require a loopback transport, a signed, current RS256
 [Access assertion](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
