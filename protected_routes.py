@@ -67,7 +67,7 @@ class Access:
             self.keys = jwt.PyJWKClient(self.issuer + '/cdn-cgi/access/certs', timeout=4)
 
     def verify(self, assertion):
-        if not self.keys or not isinstance(assertion, str) or not assertion or len(assertion) > 16384:
+        if not self.keys or not isinstance(assertion, str) or not assertion or len(assertion) > 4096:
             return False
         if not assertion.isascii() or assertion.count('.') != 2:
             return False
@@ -172,7 +172,7 @@ async def _upload(request):
         # Reject paths before multipart parsing can silently strip components.
         dispositions = part.headers.getall('Content-Disposition', [])
         if (len(dispositions) != 1
-                or re.search(r'[/\\]|%2[fF]|%5[cC]|filename\s*\*', dispositions[0], re.I)
+                or re.search(r'(?:\.\.|[/\\]|%2[fF]|%5[cC]|filename\s*\*)', dispositions[0], re.I)
                 or len(re.findall(r'(?:^|;)\s*filename\s*=', dispositions[0], re.I)) > 1
                 or 'Content-Transfer-Encoding' in part.headers or 'Content-Encoding' in part.headers):
             raise ValueError
@@ -205,7 +205,10 @@ def install(app):
     directory = os.getenv('AUTHORIZED_MUSIC_DIR', '')
     credentials = os.getenv('GMN_HA_SECRET_DIR', '')
     entities = {e.strip() for e in os.getenv('GMN_HA_ENTITIES', '').split(',') if e.strip()}
-    if directory and credentials and os.path.normcase(os.path.abspath(directory)) == os.path.normcase(os.path.abspath(credentials)):
+    if directory and credentials and (
+        os.path.normcase(os.path.abspath(directory)) == os.path.normcase(os.path.abspath(credentials))
+        or os.path.normcase(os.path.realpath(directory)) == os.path.normcase(os.path.realpath(credentials))
+    ):
         raise ValueError('Separate audio and credential storage required')
     for eid in entities:
         _entity(eid)
