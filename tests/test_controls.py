@@ -250,3 +250,13 @@ class ControlTests(AioHTTPTestCase):
                 library._label(value)
         for url in ('https://[', 'https://example.com:65536', 'http://host.example'):
             self.assertEqual(server._safe_https_url(url), '')
+
+    async def test_autonomy_diagnostics_stays_read_only_and_never_exposes_secrets(self):
+        h = await self.headers()
+        resp = await self.client.post('/api/autonomy/diagnostics', json={}, headers=h)
+        self.assertEqual(resp.status, 405)
+        get_resp = await self.client.get('/api/autonomy/diagnostics', headers=h)
+        self.assertEqual(get_resp.status, 200)
+        body = await get_resp.text()
+        self.assertNotIn(self.password, body)
+        self.assertNotIn('Cf-Access-Jwt-Assertion', body)

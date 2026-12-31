@@ -6,6 +6,9 @@ const state = {
   qrPollTimer: null,
   lastQrUpdatedAt: 0,
   confirmAction: null,
+  tabAbortController: null,
+  tabRequestSeq: 0,
+  needsPageReloadOnReconnect: false,
 };
 
 function $(id) {
@@ -54,19 +57,76 @@ function fmtUptime(sec) {
   return d > 0 ? `${d}d ${h}h ${m}m` : `${h}h ${m}m`;
 }
 
+function showConnectionBanner(title, message, options = {}) {
+  const banner = $('conn-banner');
+  if (!banner) return;
+  $('conn-banner-title').textContent = title;
+  $('conn-banner-text').textContent = message;
+  state.needsPageReloadOnReconnect = Boolean(options.reloadOnRetry);
+  banner.classList.toggle('conn-banner-danger', Boolean(options.danger));
+  banner.classList.remove('hidden');
+}
+
+function hideConnectionBanner() {
+  const banner = $('conn-banner');
+  if (!banner) return;
+  state.needsPageReloadOnReconnect = false;
+  banner.classList.add('hidden');
+  banner.classList.remove('conn-banner-danger');
+}
+
+function isAbortError(err) {
+  return Boolean(err && (err.name === 'AbortError' || err.message === 'aborted'));
+}
+
 async function apiFetch(url, options = {}) {
   const headers = Object.assign({ Accept: 'application/json' }, options.headers || {});
   if (options.method && options.method !== 'GET' && state.csrfToken) {
     headers['X-CSRF-Token'] = state.csrfToken;
   }
-  const resp = await fetch(url, Object.assign({}, options, { headers, credentials: 'same-origin' }));
+  let resp;
+  try {
+    resp = await fetch(url, Object.assign({}, options, { headers, credentials: 'same-origin' }));
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    showConnectionBanner(
+      'Offline or Host Unreachable',
+      'Could not reach the panel backend. Check your network or Cloudflare Tunnel and click Reconnect.',
+      { danger: true }
+    );
+    throw new Error('Network error');
+  }
+  const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+  if (resp.redirected && !ctype.includes('application/json')) {
+    showConnectionBanner(
+      'Cloudflare Access Session Expired',
+      'Your gateway session expired and redirected to sign-in. Click Reconnect to re-authenticate.',
+      { danger: true, reloadOnRetry: true }
+    );
+    throw new Error('access_expired');
+  }
   if (resp.status === 401 && url !== '/api/auth/login') {
+    showConnectionBanner(
+      'Panel Session Expired (HTTP 401)',
+      'Your panel session is no longer active. Sign in again to resume live monitoring.',
+      { danger: false }
+    );
     showLogin();
     throw new Error('unauthorized');
   }
-  const data = await resp.json().catch(() => ({}));
+  const data = ctype.includes('application/json') ? await resp.json().catch(() => ({})) : {};
+  if (resp.status === 403 && !url.startsWith('/api/ha/') && !url.startsWith('/api/music-library')) {
+    showConnectionBanner(
+      'Access or CSRF Verification Required (HTTP 403)',
+      data.message || 'Cloudflare Access or session CSRF token may have expired. Click Reconnect to refresh.',
+      { danger: true, reloadOnRetry: true }
+    );
+  }
   if (!resp.ok) {
     throw new Error(data.message || data.error || `HTTP ${resp.status}`);
+  }
+  if (url !== '/api/auth/login') {
+    hideConnectionBanner();
   }
   return data;
 }
@@ -397,17 +457,87 @@ function stopQrPolling() {
   }
 }
 
+function renderAutonomyDiagnostics(diag) {
+  const pill = $('diag-status-pill');
+  const grid = $('diag-tables-grid');
+  const hint = $('diag-summary-hint');
+  const gatingBox = $('diag-gating-list');
+  if (!pill || !grid || !hint || !gatingBox) return;
+
+  const info = diag && typeof diag === 'object' ? diag : { status: 'unavailable', tables: {}, gating_counts: [] };
+  const status = info.status || 'unavailable';
+  pill.textContent = status === 'ok' ? 'Read-Only OK' : status === 'degraded' ? 'Partial Schema' : 'Unavailable';
+  pill.className = `pill ${status === 'ok' ? 'pill-ok' : status === 'degraded' ? 'pill-warn' : 'pill-bad'}`;
+  hint.textContent = info.summary_hint || 'Diagnostic summary unavailable.';
+
+  const tableLabels = [
+    ['social_reviews', 'Social Reviews'],
+    ['social_memories_v3', 'v3 Long-Term Memories'],
+    ['autonomy_desire_proposals', 'Desire Proposals'],
+    ['autonomy_telemetry_daily', 'Daily Telemetry'],
+  ];
+  const tables = info.tables || {};
+  const proposalStatuses = info.proposal_statuses || {};
+
+  grid.textContent = '';
+  for (const [key, label] of tableLabels) {
+    const t = tables[key] || { available: false, count: 0, latest_at: null };
+    let detail = t.latest_at ? `Latest: ${t.latest_at}` : (t.available ? 'No rows recorded yet' : 'Table unavailable');
+    if (key === 'autonomy_desire_proposals' && Object.keys(proposalStatuses).length) {
+      const parts = Object.entries(proposalStatuses).map(([st, cnt]) => `${st}: ${cnt}`);
+      detail = `${parts.join(' · ')}${t.latest_at ? ` · ${t.latest_at}` : ''}`;
+    }
+    grid.appendChild(
+      el('div', { className: 'diag-card' }, [
+        el('div', { className: 'diag-card-top' }, [
+          el('span', { className: 'diag-card-title', text: label }),
+          el('span', {
+            className: `pill ${t.available ? 'pill-ok' : 'pill-muted'}`,
+            text: t.available ? 'Ready' : 'Unavailable',
+          }),
+        ]),
+        el('div', { className: 'diag-card-val mono', text: t.available ? String(t.count ?? 0) : '-' }),
+        el('div', { className: 'diag-card-sub mono', text: detail }),
+      ])
+    );
+  }
+
+  gatingBox.textContent = '';
+  const gating = Array.isArray(info.gating_counts) ? info.gating_counts : [];
+  if (!gating.length) {
+    gatingBox.appendChild(
+      el('span', {
+        className: 'muted',
+        text: info.db_available
+          ? 'No gating or silence telemetry rows recorded yet.'
+          : 'Telemetry unavailable (autonomy database not reachable).',
+      })
+    );
+  } else {
+    for (const row of gating) {
+      gatingBox.appendChild(
+        el('div', { className: 'diag-chip' }, [
+          el('span', { className: 'mono', text: String(row.metric) }),
+          el('strong', { className: 'mono', text: String(row.total) }),
+          row.latest_day ? el('span', { className: 'muted mono', text: String(row.latest_day) }) : null,
+        ])
+      );
+    }
+  }
+}
+
 /* ---------- Render Autonomy & Usage ---------- */
 function renderAutonomy(data) {
   const { autonomy, usage, media } = data;
   const c = autonomy.counts || {};
   $('autonomy-version-pill').textContent = `gmn-autonomy v${autonomy.version}`;
   $('usage-budget-pill').textContent = `Daily budget: ${usage.daily_budget_points} pts`;
+  renderAutonomyDiagnostics(autonomy.diagnostics);
 
   const kpis = [
     ['Long-term Memories', c.memories ?? 0, `v3 memories: ${c.social_memories_v3 ?? 0}`],
     ['Social Reviews', c.social_reviews ?? 0, `Profiles: ${c.social_profiles ?? 0}`],
-    ['Autonomy Desires', c.autonomy_desires ?? 0, `Outreach outcomes: ${c.social_outreach_outcomes ?? 0}`],
+    ['Autonomy Desires', c.autonomy_desires ?? 0, `Proposals: ${c.autonomy_desire_proposals ?? 0} · Outcomes: ${c.social_outreach_outcomes ?? 0}`],
     ['Vision Cache / Stickers', `${media.vision_cache_rows ?? 0}`, `Stickers: ${(media.stickers && media.stickers.stickers) ?? 0}`],
   ];
   const wrap = $('autonomy-kpis');
@@ -562,26 +692,42 @@ function renderConfig(data) {
 }
 
 /* ---------- Data loaders ---------- */
-async function loadOverview() {
-  const data = await apiFetch('/api/overview');
+function beginTabRequest() {
+  if (state.tabAbortController) {
+    state.tabAbortController.abort();
+  }
+  const controller = new AbortController();
+  state.tabAbortController = controller;
+  const seq = ++state.tabRequestSeq;
+  return { signal: controller.signal, seq };
+}
+
+function isCurrentTabRequest(seq, tabName) {
+  return seq === state.tabRequestSeq && (!tabName || state.activeTab === tabName);
+}
+
+async function loadOverview(signal, seq = state.tabRequestSeq) {
+  const data = await apiFetch('/api/overview', { signal });
+  if (!isCurrentTabRequest(seq, 'overview')) return;
   renderOverview(data);
   if (data.qqmusic) renderQQStatus(data.qqmusic);
 }
 
-async function loadQQMusic() {
-  const data = await apiFetch('/api/qqmusic/status');
+async function loadQQMusic(signal, seq = state.tabRequestSeq) {
+  const data = await apiFetch('/api/qqmusic/status', { signal });
+  if (!isCurrentTabRequest(seq, 'qqmusic')) return;
   renderQQStatus(data);
 }
 
 let activityRequest = 0;
-async function loadActivity() {
+async function loadActivity(signal) {
   const request = ++activityRequest;
   const list = $('activity-counts');
   const note = $('activity-sample');
   list.textContent = '';
   note.textContent = 'Reading recent events…';
   try {
-    const {sample, counts} = await apiFetch('/api/activity');
+    const { sample, counts } = await apiFetch('/api/activity', { signal });
     if (request !== activityRequest) return;
     const rows = [
       ['Vision replies', counts.vision, 'Failed attempts', counts.vision_failed, 'Local OCR', counts.ocr],
@@ -602,31 +748,35 @@ async function loadActivity() {
       ? 'Counts are events, not unique messages.'
       : 'No matching events in this sample.';
     note.textContent = 'Recent log lines: ' + sample + ' · ' + summary + ' · ' + new Date().toLocaleTimeString();
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) return;
     if (request === activityRequest) note.textContent = 'Journal unavailable. Refresh to retry.';
   }
 }
 
-async function loadAutonomy() {
-  void loadActivity();
-  const data = await apiFetch('/api/autonomy');
+async function loadAutonomy(signal, seq = state.tabRequestSeq) {
+  void loadActivity(signal);
+  const data = await apiFetch('/api/autonomy', { signal });
+  if (!isCurrentTabRequest(seq, 'autonomy')) return;
   renderAutonomy(data);
 }
 
-async function loadLogs() {
+async function loadLogs(signal, seq = state.tabRequestSeq) {
   const unit = $('log-unit').value;
   const lines = $('log-lines').value;
   const q = $('log-query').value.trim();
   const out = $('log-output');
   out.textContent = 'Loading logs...';
   const qs = new URLSearchParams({ unit, lines, q });
-  const data = await apiFetch(`/api/logs?${qs.toString()}`);
+  const data = await apiFetch(`/api/logs?${qs.toString()}`, { signal });
+  if (!isCurrentTabRequest(seq, 'logs')) return;
   out.textContent = data.lines.length ? data.lines.join('\n') : '(No matching log lines)';
   out.scrollTop = out.scrollHeight;
 }
 
-async function loadConfig() {
-  const data = await apiFetch('/api/config');
+async function loadConfig(signal, seq = state.tabRequestSeq) {
+  const data = await apiFetch('/api/config', { signal });
+  if (!isCurrentTabRequest(seq, 'config')) return;
   renderConfig(data);
 }
 
@@ -636,22 +786,23 @@ async function manage(path, data) {
       { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
     await apiFetch('/api/' + path, { method: 'POST', ...options });
     showToast('Done');
-    await loadControls();
+    await refreshActiveTab();
     return true;
   } catch (error) {
-    showToast(error.message);
+    if (!isAbortError(error)) showToast(error.message);
     return false;
   }
 }
 
-async function loadControls() {
+async function loadControls(signal, seq = state.tabRequestSeq) {
   await Promise.all(['ha', 'music'].map(async key => {
     const home = key === 'ha';
     const items = $(key + '-items');
     const status = $(key + '-status');
     items.replaceChildren();
     try {
-      const data = await apiFetch(home ? '/api/ha/overview' : '/api/music-library');
+      const data = await apiFetch(home ? '/api/ha/overview' : '/api/music-library', { signal });
+      if (!isCurrentTabRequest(seq, 'controls')) return;
       status.textContent = home ? (data.configured ? 'Connected' : 'No credential saved') : data.count + ' tracks';
       for (const item of home ? data.entities : data.tracks) {
         const title = home ? item.entity_id + ' · ' + item.state : item.title + ' · ' + item.creator;
@@ -665,21 +816,63 @@ async function loadControls() {
         items.append(row);
       }
     } catch (error) {
-      status.textContent = 'Unavailable. Check Access and server configuration.';
+      if (isAbortError(error)) return;
+      if (isCurrentTabRequest(seq, 'controls')) {
+        status.textContent = 'Unavailable. Check Access and server configuration.';
+      }
     }
   }));
 }
 
 async function refreshActiveTab() {
-  if (state.activeTab === 'controls') return loadControls();
+  const { signal, seq } = beginTabRequest();
+  const tab = state.activeTab;
   try {
-    if (state.activeTab === 'overview') await loadOverview();
-    else if (state.activeTab === 'qqmusic') await loadQQMusic();
-    else if (state.activeTab === 'autonomy') await loadAutonomy();
-    else if (state.activeTab === 'logs') await loadLogs();
-    else if (state.activeTab === 'config') await loadConfig();
+    if (tab === 'controls') await loadControls(signal, seq);
+    else if (tab === 'overview') await loadOverview(signal, seq);
+    else if (tab === 'qqmusic') await loadQQMusic(signal, seq);
+    else if (tab === 'autonomy') await loadAutonomy(signal, seq);
+    else if (tab === 'logs') await loadLogs(signal, seq);
+    else if (tab === 'config') await loadConfig(signal, seq);
   } catch (err) {
-    if (err.message !== 'unauthorized') showToast(`Load failed: ${err.message}`);
+    if (isAbortError(err)) return;
+    if (err.message !== 'unauthorized' && err.message !== 'access_expired') {
+      showToast(`Load failed: ${err.message}`);
+    }
+  }
+}
+
+async function activateTab(tabName) {
+  const targetBtn = document.querySelector(`.tab[data-tab="${tabName}"]`);
+  const targetPanel = $(`tab-${tabName}`);
+  if (!targetBtn || !targetPanel) return;
+  document.querySelectorAll('.tab[data-tab]').forEach((b) => b.classList.remove('active'));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+  targetBtn.classList.add('active');
+  state.activeTab = tabName;
+  targetPanel.classList.add('active');
+  await refreshActiveTab();
+}
+
+async function reconnectPanel() {
+  if (state.needsPageReloadOnReconnect) {
+    window.location.reload();
+    return;
+  }
+  try {
+    const status = await apiFetch('/api/auth/status');
+    if (status.authenticated) {
+      state.csrfToken = status.csrf_token || '';
+      setSshLink(status.ssh_url || '');
+      hideConnectionBanner();
+      showApp();
+      await refreshActiveTab();
+      showToast('Reconnected');
+    } else {
+      showLogin();
+    }
+  } catch (err) {
+    if (!isAbortError(err)) showToast(`Reconnect failed: ${err.message}`);
   }
 }
 
@@ -735,9 +928,10 @@ function bindEvents() {
       });
       state.csrfToken = res.csrf_token || '';
       setSshLink(res.ssh_url || '');
+      hideConnectionBanner();
       $('login-password').value = '';
       showApp();
-      await loadOverview();
+      await refreshActiveTab();
     } catch (err) {
       errBox.textContent = err.message;
       errBox.classList.remove('hidden');
@@ -754,16 +948,52 @@ function bindEvents() {
   });
 
   $('btn-refresh').addEventListener('click', () => refreshActiveTab());
+  $('btn-conn-retry').addEventListener('click', () => reconnectPanel());
+  $('btn-conn-dismiss').addEventListener('click', () => hideConnectionBanner());
+
+  window.addEventListener('offline', () => {
+    showConnectionBanner(
+      'Browser Offline',
+      'Network connection was lost. Click Reconnect once connectivity returns.',
+      { danger: true }
+    );
+  });
+  window.addEventListener('online', () => {
+    if (!$('app-view').classList.contains('hidden')) {
+      reconnectPanel();
+    }
+  });
 
   document.querySelectorAll('.tab[data-tab]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      document.querySelectorAll('.tab[data-tab]').forEach((b) => b.classList.remove('active'));
-      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
-      btn.classList.add('active');
-      state.activeTab = btn.dataset.tab;
-      $(`tab-${state.activeTab}`).classList.add('active');
-      await refreshActiveTab();
-    });
+    btn.addEventListener('click', () => activateTab(btn.dataset.tab));
+  });
+
+  // Keyboard shortcuts: 1-6 switch tabs, R refreshes active tab, Escape closes modal.
+  const tabOrder = Array.from(document.querySelectorAll('.tab[data-tab]')).map((b) => b.dataset.tab);
+  document.addEventListener('keydown', (ev) => {
+    if (!$('confirm-modal').classList.contains('hidden')) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeConfirm();
+      }
+      return;
+    }
+    if ($('app-view').classList.contains('hidden')) return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (ev.target && ev.target.isContentEditable)) {
+      return;
+    }
+    if (ev.key >= '1' && ev.key <= '6') {
+      const idx = Number(ev.key) - 1;
+      if (tabOrder[idx]) {
+        ev.preventDefault();
+        activateTab(tabOrder[idx]);
+      }
+    } else if (ev.key === 'r' || ev.key === 'R') {
+      ev.preventDefault();
+      refreshActiveTab();
+    }
   });
 
   // QQ Music controls
@@ -821,11 +1051,11 @@ function bindEvents() {
   });
 
   // Logs
-  $('btn-log-load').addEventListener('click', loadLogs);
-  $('log-unit').addEventListener('change', loadLogs);
-  $('log-lines').addEventListener('change', loadLogs);
+  $('btn-log-load').addEventListener('click', () => refreshActiveTab());
+  $('log-unit').addEventListener('change', () => refreshActiveTab());
+  $('log-lines').addEventListener('change', () => refreshActiveTab());
   $('log-query').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') loadLogs();
+    if (e.key === 'Enter') refreshActiveTab();
   });
 
   // Confirm modal
@@ -844,8 +1074,9 @@ async function boot() {
     if (status.authenticated) {
       state.csrfToken = status.csrf_token || '';
       setSshLink(status.ssh_url || '');
+      hideConnectionBanner();
       showApp();
-      await loadOverview();
+      await refreshActiveTab();
     } else {
       showLogin();
     }

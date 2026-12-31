@@ -116,6 +116,70 @@ class RedactionAndCollectorTests(unittest.TestCase):
             data = collectors.collect_autonomy_and_usage(root)
             self.assertEqual(data['autonomy']['counts']['autonomy_desires'], 1)
             self.assertEqual(data['autonomy']['desires'][0]['topic'], 'tool_recovery')
+            self.assertEqual(data['autonomy']['diagnostics']['status'], 'degraded')
+
+    def test_autonomy_diagnostics_aggregates_counts_timestamps_and_telemetry_schemas(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            con = sqlite3.connect(root / 'autonomy.local.sqlite3')
+            con.executescript(
+                '''
+                CREATE TABLE social_reviews(id INTEGER PRIMARY KEY, owner INTEGER, at REAL, summary TEXT);
+                CREATE TABLE social_memories_v3(id INTEGER PRIMARY KEY, speaker INTEGER, text TEXT, updated REAL);
+                CREATE TABLE autonomy_desire_proposals(id INTEGER PRIMARY KEY, status TEXT, created_at REAL, detail TEXT);
+                CREATE TABLE autonomy_telemetry_daily(day TEXT, metric TEXT, count INTEGER);
+                INSERT INTO social_reviews VALUES (1, 10001, 1798000000.0, 'PRIVATE_REVIEW_BODY');
+                INSERT INTO social_memories_v3 VALUES (1, 20002, 'PRIVATE_MEMORY_FACT', 1798000600.0);
+                INSERT INTO autonomy_desire_proposals VALUES (1, 'approved', 1798001200.0, 'PRIVATE_PROPOSAL_NOTE');
+                INSERT INTO autonomy_desire_proposals VALUES (2, 'pending', 1798001800.0, 'ANOTHER_PRIVATE_NOTE');
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-30', 'quiet_hours_skip', 5);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'quiet_hours_skip', 3);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'chime_allow', 2);
+                '''
+            )
+            con.commit()
+            con.close()
+
+            diag = collectors.collect_autonomy_diagnostics(root)
+            self.assertEqual(diag['status'], 'ok')
+            self.assertTrue(diag['db_available'])
+            self.assertEqual(diag['tables']['social_reviews']['count'], 1)
+            self.assertEqual(diag['tables']['social_memories_v3']['count'], 1)
+            self.assertEqual(diag['tables']['autonomy_desire_proposals']['count'], 2)
+            self.assertEqual(diag['tables']['autonomy_telemetry_daily']['count'], 3)
+            self.assertIsNotNone(diag['tables']['social_reviews']['latest_at'])
+            self.assertEqual(diag['tables']['autonomy_telemetry_daily']['latest_at'], '2026-12-31')
+            self.assertEqual(diag['proposal_statuses'], {'approved': 1, 'pending': 1})
+            metrics = {row['metric']: row['total'] for row in diag['gating_counts']}
+            self.assertEqual(metrics['quiet_hours_skip'], 8)
+            self.assertEqual(metrics['chime_allow'], 2)
+            serialized = json.dumps(diag)
+            for secret_text in ('PRIVATE_REVIEW_BODY', 'PRIVATE_MEMORY_FACT', 'PRIVATE_PROPOSAL_NOTE', '10001', '20002'):
+                self.assertNotIn(secret_text, serialized)
+
+        # Wide numeric counter schema in autonomy_telemetry_daily
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            con = sqlite3.connect(root / 'autonomy.local.sqlite3')
+            con.executescript(
+                '''
+                CREATE TABLE social_reviews(id INTEGER PRIMARY KEY, at REAL);
+                CREATE TABLE social_memories_v3(id INTEGER PRIMARY KEY, updated REAL);
+                CREATE TABLE autonomy_desire_proposals(id INTEGER PRIMARY KEY, status TEXT, updated_at TEXT);
+                CREATE TABLE autonomy_telemetry_daily(day TEXT, chime_allowed INTEGER, quiet_blocked INTEGER, note TEXT);
+                INSERT INTO social_reviews VALUES (1, 1798000000.0);
+                INSERT INTO autonomy_desire_proposals VALUES (1, 'approved', '2026-12-31T10:20:30Z');
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 4, 9, 'PRIVATE_WIDE_TEXT');
+                '''
+            )
+            con.commit()
+            con.close()
+            diag = collectors.collect_autonomy_diagnostics(root)
+            self.assertEqual(diag['status'], 'ok')
+            self.assertEqual(diag['tables']['autonomy_desire_proposals']['latest_at'], '2026-12-31 10:20:30')
+            metrics = {row['metric']: row['total'] for row in diag['gating_counts']}
+            self.assertEqual(metrics, {'quiet_blocked': 9, 'chime_allowed': 4})
+            self.assertNotIn('PRIVATE_WIDE_TEXT', json.dumps(diag))
 
     def test_parse_nameservers_and_xiaoai_log_unit(self):
         sample = '# generated\nnameserver 192.0.2.1\nnameserver 1.1.1.1\n'
@@ -176,9 +240,22 @@ class PanelHTTPTests(AioHTTPTestCase):
         self._tmp.cleanup()
 
     async def test_unauthenticated_endpoints_return_401(self):
-        for path in ('/api/overview', '/api/autonomy', '/api/config', '/api/logs?unit=gmn-bot', '/api/qqmusic/status'):
+        for path in ('/api/overview', '/api/autonomy', '/api/autonomy/diagnostics', '/api/config', '/api/logs?unit=gmn-bot', '/api/qqmusic/status'):
             resp = await self.client.get(path)
             self.assertEqual(resp.status, 401, path)
+
+    async def test_autonomy_diagnostics_endpoint_auth_and_degraded_fallback(self):
+        auth = {'Authorization': 'Bearer test-panel-password-123'}
+        resp = await self.client.get('/api/autonomy/diagnostics', headers=auth)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.headers.get('Cache-Control'), 'no-store')
+        payload = await resp.json()
+        self.assertEqual(payload['status'], 'unavailable')
+        self.assertFalse(payload['db_available'])
+        self.assertEqual(
+            set(payload['tables'].keys()),
+            {'social_reviews', 'social_memories_v3', 'autonomy_desire_proposals', 'autonomy_telemetry_daily'},
+        )
 
     async def test_static_assets_and_path_traversal_blocked(self):
         idx = await self.client.get('/')

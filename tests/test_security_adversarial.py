@@ -480,6 +480,78 @@ class FilesystemCollectorAndFrontendXSSAdversarialTests(unittest.IsolatedAsyncio
         for forbidden_sink in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function'):
             self.assertNotIn(forbidden_sink, app_js)
         self.assertIsNone(re.search(r'\bon[a-z]+\s*=', index_html, re.IGNORECASE))
+        for required_ux in ('AbortController', 'conn-banner', 'renderAutonomyDiagnostics', 'reconnectPanel'):
+            self.assertIn(required_ux, app_js)
+        for required_id in ('conn-banner', 'btn-conn-retry', 'diag-tables-grid', 'diag-gating-list'):
+            self.assertIn(required_id, index_html)
+
+    def test_autonomy_diagnostics_resists_corrupt_missing_symlink_and_untrusted_rows(self):
+        # Missing database degrades cleanly
+        with tempfile.TemporaryDirectory() as td:
+            res = collectors.collect_autonomy_diagnostics(Path(td))
+            self.assertEqual(res['status'], 'unavailable')
+            self.assertFalse(res['db_available'])
+
+        # Corrupt / malformed non-SQLite database file degrades cleanly without throwing
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'autonomy.local.sqlite3').write_bytes(b'NOT A VALID SQLITE DATABASE\x00\xff' * 16)
+            res = collectors.collect_autonomy_diagnostics(root)
+            self.assertEqual(res['status'], 'unavailable')
+            self.assertFalse(res['db_available'])
+
+        # Symlinked database pointing outside bot_dir must be refused
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'bot'
+            outside = Path(td) / 'outside.sqlite3'
+            root.mkdir()
+            con = sqlite3.connect(outside)
+            con.execute('CREATE TABLE social_reviews(id INTEGER PRIMARY KEY, at REAL)')
+            con.execute('INSERT INTO social_reviews VALUES (1, 1798000000.0)')
+            con.commit()
+            con.close()
+            db_link = root / 'autonomy.local.sqlite3'
+            linked = False
+            try:
+                os.symlink(outside, db_link)
+                linked = True
+            except OSError:
+                pass
+            if linked:
+                res = collectors.collect_autonomy_diagnostics(root)
+                self.assertEqual(res['status'], 'unavailable')
+                self.assertFalse(res['db_available'])
+            else:
+                with patch.object(Path, 'is_symlink', return_value=True):
+                    res = collectors.collect_autonomy_diagnostics(root)
+                    self.assertEqual(res['status'], 'unavailable')
+                    self.assertFalse(res['db_available'])
+
+        # Injection-like telemetry metric names and private memory text must never leak
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            con = sqlite3.connect(root / 'autonomy.local.sqlite3')
+            con.executescript(
+                """
+                CREATE TABLE social_reviews(id INTEGER PRIMARY KEY, at REAL);
+                CREATE TABLE social_memories_v3(id INTEGER PRIMARY KEY, text TEXT, updated REAL);
+                CREATE TABLE autonomy_desire_proposals(id INTEGER PRIMARY KEY, status TEXT, created_at REAL);
+                CREATE TABLE autonomy_telemetry_daily(day TEXT, metric TEXT, count INTEGER);
+                INSERT INTO social_memories_v3 VALUES (1, 'TOP_SECRET_CHAT_TRANSCRIPT', 1798000000.0);
+                INSERT INTO autonomy_desire_proposals VALUES (1, '<script>evil</script>', 1798000000.0);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', '''; DROP TABLE social_reviews; --', 99);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', 7);
+                """
+            )
+            con.commit()
+            con.close()
+            res = collectors.collect_autonomy_diagnostics(root)
+            serialized = json.dumps(res)
+            self.assertNotIn('TOP_SECRET_CHAT_TRANSCRIPT', serialized)
+            self.assertNotIn('DROP TABLE', serialized)
+            self.assertNotIn('<script>', serialized)
+            self.assertEqual(res['proposal_statuses'], {'other': 1})
+            self.assertEqual([m['metric'] for m in res['gating_counts']], ['safe_gate_reason'])
 
 
 if __name__ == '__main__':

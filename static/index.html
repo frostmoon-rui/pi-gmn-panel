@@ -33,22 +33,32 @@
       </div>
       <div class="topbar-actions">
         <span id="last-updated" class="pill pill-muted">Waiting</span>
-        <button id="btn-refresh" class="btn btn-ghost">Refresh</button>
+        <button id="btn-refresh" class="btn btn-ghost" title="Refresh active tab (Shortcut: R)">Refresh</button>
         <button id="btn-logout" class="btn btn-ghost">Sign out</button>
       </div>
     </header>
 
     <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="overview">Overview</button>
-      <button class="tab" data-tab="qqmusic">QQ Music Login</button>
-      <button class="tab" data-tab="autonomy">Autonomy &amp; Models</button>
-      <button class="tab" data-tab="logs">Live Logs</button>
-      <button class="tab" data-tab="controls">Home &amp; Library</button>
-      <button class="tab" data-tab="config">Config &amp; Lists</button>
+      <button class="tab active" data-tab="overview" title="Shortcut: 1">Overview</button>
+      <button class="tab" data-tab="qqmusic" title="Shortcut: 2">QQ Music Login</button>
+      <button class="tab" data-tab="autonomy" title="Shortcut: 3">Autonomy &amp; Models</button>
+      <button class="tab" data-tab="logs" title="Shortcut: 4">Live Logs</button>
+      <button class="tab" data-tab="controls" title="Shortcut: 5">Home &amp; Library</button>
+      <button class="tab" data-tab="config" title="Shortcut: 6">Config &amp; Lists</button>
       <a id="nav-ssh-link" class="tab-link hidden" target="_blank" rel="noopener noreferrer">SSH ↗</a>
     </nav>
 
     <main class="main-content">
+      <div id="conn-banner" class="conn-banner hidden" role="status" aria-live="polite">
+        <div class="conn-banner-copy">
+          <strong id="conn-banner-title">Connection issue</strong>
+          <span id="conn-banner-text" class="muted"></span>
+        </div>
+        <div class="conn-banner-actions">
+          <button id="btn-conn-retry" type="button" class="btn btn-primary btn-sm">Reconnect</button>
+          <button id="btn-conn-dismiss" type="button" class="btn btn-ghost btn-sm">Dismiss</button>
+        </div>
+      </div>
       <div id="toast" class="toast hidden"></div>
 
       <!-- Tab 1: Overview -->
@@ -187,6 +197,19 @@
       <!-- Tab 3: Autonomy & AI -->
       <section id="tab-autonomy" class="tab-panel">
         <div class="kpi-grid" id="autonomy-kpis"></div>
+        <section class="card" aria-labelledby="diag-heading">
+          <div class="card-head wrap">
+            <h2 id="diag-heading">Autonomy &amp; Memory Diagnostics (Read-Only)</h2>
+            <span id="diag-status-pill" class="pill pill-muted">Waiting</span>
+          </div>
+          <div id="diag-tables-grid" class="diag-grid"></div>
+          <div class="divider"></div>
+          <div class="card-head wrap">
+            <h3>Recent Gating &amp; Silence Counters</h3>
+            <span id="diag-summary-hint" class="muted"></span>
+          </div>
+          <div id="diag-gating-list" class="diag-gating-list"></div>
+        </section>
         <section class="card" aria-labelledby="activity-heading">
           <div class="card-head"><h2 id="activity-heading">Conversation diagnostics</h2></div>
           <div class="activity" id="activity-counts"></div>

@@ -359,6 +359,10 @@ def create_app(
         data = await asyncio.to_thread(collectors.collect_autonomy_and_usage, resolved_bot_dir)
         return web.json_response(data)
 
+    async def api_autonomy_diagnostics(request: web.Request) -> web.Response:
+        data = await asyncio.to_thread(collectors.collect_autonomy_diagnostics, resolved_bot_dir)
+        return web.json_response(data)
+
     async def api_config(request: web.Request) -> web.Response:
         data = await asyncio.to_thread(collectors.collect_config_summary, resolved_bot_dir)
         return web.json_response(data)
@@ -468,6 +472,7 @@ def create_app(
     app.router.add_post('/api/auth/logout', auth_logout)
     app.router.add_get('/api/overview', api_overview)
     app.router.add_get('/api/autonomy', api_autonomy)
+    app.router.add_get('/api/autonomy/diagnostics', api_autonomy_diagnostics)
     app.router.add_get('/api/config', api_config)
     app.router.add_get('/api/activity', api_activity)
     app.router.add_get('/api/logs', api_logs)

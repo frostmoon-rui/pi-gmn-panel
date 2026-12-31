@@ -65,6 +65,27 @@ REDACT_PATTERNS = (
 )
 
 SAFE_GROUP_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+SAFE_METRIC_RE = re.compile(r'^[A-Za-z0-9_.:/-]{1,64}$')
+SAFE_STATUS_RE = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
+SAFE_DAY_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+DIAGNOSTIC_TABLES = (
+    'social_reviews',
+    'social_memories_v3',
+    'autonomy_desire_proposals',
+    'autonomy_telemetry_daily',
+)
+
+DIAGNOSTIC_TS_COLUMNS = (
+    'updated_at',
+    'created_at',
+    'at',
+    'updated',
+    'recorded_at',
+    'ts',
+    'timestamp',
+    'day',
+)
 
 
 def redact_text(text: str) -> str:
@@ -100,17 +121,40 @@ def _read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
+def _path_is_confined(path: Path, base_dir: Path | None) -> bool:
+    """Reject symlinks and verify that path stays strictly inside base_dir when provided."""
+    try:
+        if path.is_symlink():
+            return False
+        if base_dir is None:
+            return True
+        base_resolved = base_dir.resolve(strict=True)
+        # Check every intermediate component between base_dir and path for symlinks.
+        cur = path
+        while True:
+            if cur.is_symlink():
+                return False
+            if cur == base_dir or cur.parent == cur:
+                break
+            cur = cur.parent
+        resolved = path.resolve(strict=True)
+        return resolved == base_resolved or base_resolved in resolved.parents
+    except OSError:
+        return False
+
+
 @contextmanager
-def _open_ro_sqlite(path: Path):
+def _open_ro_sqlite(path: Path, *, base_dir: Path | None = None):
     """Yield a read-only SQLite connection; snapshot-copies WAL DBs into PrivateTmp when dir is read-only."""
-    if path.is_symlink() or not path.is_file():
+    if not _path_is_confined(path, base_dir) or not path.is_file():
         yield None
         return
     conn = None
     tmp_dir = None
     try:
+        ro_uri = f'{path.resolve().as_uri()}?mode=ro'
         try:
-            conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=1.5)
+            conn = sqlite3.connect(ro_uri, uri=True, timeout=1.5)
             conn.row_factory = sqlite3.Row
             conn.execute('PRAGMA query_only = ON')
             conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
@@ -123,13 +167,14 @@ def _open_ro_sqlite(path: Path):
             dst = Path(tmp_dir.name) / path.name
             shutil.copy2(path, dst)
             wal = Path(f'{path}-wal')
-            if not wal.is_symlink() and wal.is_file() and wal.stat().st_size <= 32 * 1024 * 1024:
+            if _path_is_confined(wal, base_dir) and wal.is_file() and wal.stat().st_size <= 32 * 1024 * 1024:
                 shutil.copy2(wal, Path(f'{dst}-wal'))
             conn = sqlite3.connect(str(dst), timeout=2.0)
             conn.row_factory = sqlite3.Row
             conn.execute('PRAGMA query_only = ON')
+            conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
         yield conn
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, ValueError):
         yield None
     finally:
         if conn is not None:
@@ -480,12 +525,168 @@ async def collect_home_assistant(ha_dir: Path = HA_DIR) -> dict[str, Any]:
     }
 
 
+def _fmt_diag_ts(value: Any) -> str | None:
+    if value is None or value == '':
+        return None
+    if isinstance(value, (int, float)):
+        return _fmt_ts(value)
+    text = str(value).strip()
+    if SAFE_DAY_RE.fullmatch(text):
+        return text
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?', text):
+        return text[:19].replace('T', ' ')
+    try:
+        return _fmt_ts(float(text))
+    except ValueError:
+        return None
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> list[tuple[str, str]]:
+    if table_name not in DIAGNOSTIC_TABLES:
+        return []
+    try:
+        rows = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+        return [(str(r['name']), str(r['type'] or '').upper()) for r in rows]
+    except sqlite3.Error:
+        return []
+
+
+def collect_autonomy_diagnostics(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
+    """Collect privacy-safe aggregate counts and latest timestamps from autonomy.local.sqlite3."""
+    tables: dict[str, dict[str, Any]] = {
+        name: {'available': False, 'count': 0, 'latest_at': None}
+        for name in DIAGNOSTIC_TABLES
+    }
+    proposal_statuses: dict[str, int] = {}
+    gating_counts: list[dict[str, Any]] = []
+    recent_days: list[dict[str, Any]] = []
+    db_available = False
+
+    with _open_ro_sqlite(bot_dir / 'autonomy.local.sqlite3', base_dir=bot_dir) as conn:
+        if conn is not None:
+            db_available = True
+            for tbl in DIAGNOSTIC_TABLES:
+                try:
+                    exists = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        (tbl,),
+                    ).fetchone()
+                    if not exists:
+                        continue
+                    cols = _table_columns(conn, tbl)
+                    col_names = [name for name, _ in cols]
+                    row = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
+                    count = int(row[0]) if row and row[0] is not None else 0
+                    latest_at = None
+                    ts_col = next((c for c in DIAGNOSTIC_TS_COLUMNS if c in col_names), None)
+                    if ts_col and count > 0:
+                        max_row = conn.execute(f'SELECT MAX("{ts_col}") FROM "{tbl}"').fetchone()
+                        if max_row:
+                            latest_at = _fmt_diag_ts(max_row[0])
+                    tables[tbl] = {'available': True, 'count': count, 'latest_at': latest_at}
+
+                    if tbl == 'autonomy_desire_proposals':
+                        status_col = next((c for c in ('status', 'state') if c in col_names), None)
+                        if status_col:
+                            for srow in conn.execute(
+                                f'SELECT "{status_col}" AS st, COUNT(*) AS cnt FROM "autonomy_desire_proposals" '
+                                f'GROUP BY "{status_col}" ORDER BY cnt DESC LIMIT 16'
+                            ):
+                                raw_st = str(srow['st'] or 'unknown').strip().lower()
+                                key = raw_st if SAFE_STATUS_RE.fullmatch(raw_st) else 'other'
+                                proposal_statuses[key] = proposal_statuses.get(key, 0) + int(srow['cnt'] or 0)
+
+                    if tbl == 'autonomy_telemetry_daily' and count > 0:
+                        day_col = next((c for c in ('day', 'date', 'bucket_day') if c in col_names), None)
+                        key_col = next((c for c in ('metric', 'event', 'reason', 'gate', 'key', 'kind') if c in col_names), None)
+                        val_col = next((c for c in ('count', 'total', 'hits', 'value', 'n') if c in col_names), None)
+                        if key_col and val_col:
+                            day_expr = f'MAX("{day_col}")' if day_col else 'NULL'
+                            for trow in conn.execute(
+                                f'SELECT "{key_col}" AS k, SUM(CAST("{val_col}" AS INTEGER)) AS total, '
+                                f'{day_expr} AS last_day FROM "autonomy_telemetry_daily" '
+                                f'GROUP BY "{key_col}" ORDER BY total DESC LIMIT 20'
+                            ):
+                                raw_metric = str(trow['k'] or '').strip()
+                                if not SAFE_METRIC_RE.fullmatch(raw_metric):
+                                    continue
+                                total_val = int(trow['total'] or 0)
+                                gating_counts.append({
+                                    'metric': raw_metric,
+                                    'total': total_val,
+                                    'latest_day': _fmt_diag_ts(trow['last_day']),
+                                })
+                            if day_col:
+                                for drow in conn.execute(
+                                    f'SELECT "{day_col}" AS d, SUM(CAST("{val_col}" AS INTEGER)) AS total '
+                                    f'FROM "autonomy_telemetry_daily" GROUP BY "{day_col}" ORDER BY "{day_col}" DESC LIMIT 7'
+                                ):
+                                    day_str = _fmt_diag_ts(drow['d'])
+                                    if day_str:
+                                        recent_days.append({'day': day_str, 'total': int(drow['total'] or 0)})
+                        else:
+                            # Wide schema: aggregate numeric counter columns safely by column name.
+                            skip_cols = {'id', 'bot', 'day', 'date', 'bucket_day', 'updated', 'updated_at', 'created_at', 'at'}
+                            numeric_cols = [
+                                name for name, ctype in cols
+                                if name not in skip_cols
+                                and SAFE_METRIC_RE.fullmatch(name)
+                                and (not ctype or any(tok in ctype for tok in ('INT', 'REAL', 'NUM')))
+                            ][:24]
+                            latest_day = None
+                            if day_col:
+                                dmax = conn.execute(f'SELECT MAX("{day_col}") FROM "autonomy_telemetry_daily"').fetchone()
+                                latest_day = _fmt_diag_ts(dmax[0]) if dmax else None
+                            for col in numeric_cols:
+                                srow = conn.execute(
+                                    f'SELECT COALESCE(SUM(CAST("{col}" AS INTEGER)), 0) FROM "autonomy_telemetry_daily"'
+                                ).fetchone()
+                                total_val = int(srow[0] or 0) if srow else 0
+                                if total_val > 0:
+                                    gating_counts.append({
+                                        'metric': col,
+                                        'total': total_val,
+                                        'latest_day': latest_day,
+                                    })
+                            gating_counts.sort(key=lambda item: (-item['total'], item['metric']))
+                except sqlite3.Error:
+                    tables[tbl] = {'available': False, 'count': 0, 'latest_at': None}
+
+    available_count = sum(1 for item in tables.values() if item['available'])
+    if not db_available:
+        status = 'unavailable'
+        summary_hint = 'Autonomy database is missing, unreadable, or blocked by safety checks.'
+    elif available_count == 0:
+        status = 'unavailable'
+        summary_hint = 'Autonomy database opened read-only, but none of the diagnostic tables exist yet.'
+    elif available_count < len(DIAGNOSTIC_TABLES):
+        status = 'degraded'
+        summary_hint = 'Some v0.4.0 autonomy tables are not present yet; available tables are shown read-only.'
+    elif tables['social_reviews']['count'] > 0 and tables['social_memories_v3']['count'] == 0:
+        status = 'ok'
+        summary_hint = 'Social reviews are recorded while v3 long-term memories are still empty (strict retain filters or mostly quiet/group traffic).'
+    else:
+        status = 'ok'
+        summary_hint = 'All autonomy diagnostic tables are readable in read-only mode.'
+
+    return {
+        'status': status,
+        'db_available': db_available,
+        'tables': tables,
+        'proposal_statuses': proposal_statuses,
+        'gating_counts': gating_counts,
+        'recent_days': recent_days,
+        'summary_hint': summary_hint,
+    }
+
+
 def collect_autonomy_and_usage(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
     try:
         autonomy_version = importlib.metadata.version('gmn-autonomy')
     except importlib.metadata.PackageNotFoundError:
         autonomy_version = 'unknown'
 
+    diagnostics = collect_autonomy_diagnostics(bot_dir)
     autonomy: dict[str, Any] = {
         'version': autonomy_version,
         'counts': {},
@@ -495,13 +696,15 @@ def collect_autonomy_and_usage(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
         'outreach': [],
         'outreach_outcomes': [],
         'evolution_control': None,
+        'diagnostics': diagnostics,
     }
 
-    with _open_ro_sqlite(bot_dir / 'autonomy.local.sqlite3') as conn:
+    with _open_ro_sqlite(bot_dir / 'autonomy.local.sqlite3', base_dir=bot_dir) as conn:
         if conn is not None:
             for tbl in (
                 'memories', 'social_memories_v3', 'social_profiles', 'social_reviews',
-                'autonomy_desires', 'social_outreach_v3', 'social_outreach_outcomes',
+                'autonomy_desires', 'autonomy_desire_proposals', 'autonomy_telemetry_daily',
+                'social_outreach_v3', 'social_outreach_outcomes',
                 'social_permissions_v3', 'social_pending_delivery',
             ):
                 try:
