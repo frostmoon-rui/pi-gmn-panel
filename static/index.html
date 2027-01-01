@@ -86,6 +86,38 @@
           </section>
         </div>
 
+        <section id="qq-login-card" class="card" aria-labelledby="qq-login-heading">
+          <div class="card-head wrap">
+            <h2 id="qq-login-heading">QQ Login &amp; QR Code (NapCat)</h2>
+            <span id="napcat-login-badge" class="pill pill-muted">Checking</span>
+          </div>
+          <div class="napcat-grid">
+            <div class="napcat-info">
+              <div id="napcat-login-meta" class="kv-list"></div>
+              <p id="napcat-login-msg" class="muted napcat-msg"></p>
+              <div class="btn-row">
+                <button id="btn-napcat-reconnect" type="button" class="btn btn-primary">Quick Reconnect</button>
+                <button id="btn-napcat-qr" type="button" class="btn btn-secondary">QR Sign-In / Refresh QR</button>
+                <button id="btn-napcat-refresh" type="button" class="btn btn-ghost">Refresh Status</button>
+              </div>
+            </div>
+            <div id="napcat-qr-wrap" class="napcat-qr-box">
+              <div class="napcat-qr-head">
+                <span class="muted">NapCat QR Code</span>
+                <span id="napcat-qr-timer" class="pill pill-muted">Hidden when online</span>
+              </div>
+              <div id="napcat-qr-placeholder" class="qr-placeholder">
+                <p>No QR scan needed while QQ is online.</p>
+                <p class="muted">If QQ disconnects or requires verification, click <strong>QR Sign-In / Refresh QR</strong> to stream the live NapCat QR code directly from the local container.</p>
+              </div>
+              <div id="napcat-qr-frame" class="napcat-qr-frame hidden">
+                <img id="napcat-qr-img" class="napcat-qr-img" alt="NapCat QQ login QR code">
+              </div>
+              <div id="napcat-qr-msg" class="qr-status-msg"></div>
+            </div>
+          </div>
+        </section>
+
         <div class="grid-2">
           <section class="card">
             <div class="card-head">

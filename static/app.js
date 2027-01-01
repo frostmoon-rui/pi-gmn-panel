@@ -5,6 +5,9 @@ const state = {
   activeTab: 'overview',
   qrPollTimer: null,
   lastQrUpdatedAt: 0,
+  napcatPollTimer: null,
+  lastNapcatQrUpdatedAt: 0,
+  napcatOnline: false,
   confirmAction: null,
   tabAbortController: null,
   tabRequestSeq: 0,
@@ -136,6 +139,7 @@ function showLogin() {
   $('ha-items').replaceChildren();
   $('music-items').replaceChildren();
   stopQrPolling();
+  stopNapCatQrPolling();
   $('app-view').classList.add('hidden');
   $('login-view').classList.remove('hidden');
 }
@@ -350,6 +354,140 @@ function renderOverview(data) {
         ])
       );
     }
+  }
+
+  if (data.napcat_session) {
+    renderNapCatLogin(data.napcat_session);
+  }
+}
+
+/* ---------- Render NapCat QQ Login & Watchdog ---------- */
+function renderNapCatLogin(info) {
+  const badge = $('napcat-login-badge');
+  const meta = $('napcat-login-meta');
+  const msg = $('napcat-login-msg');
+  const timer = $('napcat-qr-timer');
+  const ph = $('napcat-qr-placeholder');
+  const frame = $('napcat-qr-frame');
+  const img = $('napcat-qr-img');
+  const qrMsg = $('napcat-qr-msg');
+  if (!badge || !meta) return;
+
+  const online = Boolean(info.online);
+  state.napcatOnline = online;
+  const st = info.state || (online ? 'online' : 'offline');
+  const labels = {
+    online: ['QQ Online', 'pill-ok'],
+    qr_ready: ['Awaiting QR Scan', 'pill-warn'],
+    restarting: ['Reconnecting...', 'pill-warn'],
+    offline_missing_q: ['Offline (Missing -q)', 'pill-warn'],
+    blocked_manual: ['Manual Check Needed', 'pill-bad'],
+    container_stopped: ['Container Stopped', 'pill-bad'],
+    offline: ['QQ Offline', 'pill-bad'],
+  };
+  const [labelText, pillCls] = labels[st] || ['Unknown', 'pill-muted'];
+  badge.textContent = labelText;
+  badge.className = `pill ${pillCls}`;
+
+  const wd = info.watchdog || {};
+  let wdSummary = wd.enabled ? `Enabled (${Math.round((wd.check_interval_s || 180) / 60)}m check / ${Math.round((wd.cooldown_s || 3600) / 60)}m cooldown)` : 'Disabled';
+  if (wd.manual_locked) {
+    wdSummary += ' · Locked (manual verification required)';
+  } else if (wd.cooldown_remaining_s > 0) {
+    wdSummary += ` · Cooldown ${wd.cooldown_remaining_s}s`;
+  } else if (wd.last_outcome && wd.last_outcome !== 'idle') {
+    wdSummary += ` · ${wd.last_outcome}`;
+  }
+
+  meta.textContent = '';
+  const rows = [
+    ['QQ Account', info.user_id ? `${info.nickname || 'GMN Bot'} (${info.user_id})` : 'Not signed in'],
+    ['NapCat Container', `${info.container || 'gmn-napcat'} (${info.container_running ? info.container_status || 'running' : 'stopped'})`],
+    ['OneBot :3001', info.port_3001_listening ? 'Listening' : 'Not listening'],
+    ['Self-Healing Watchdog', wdSummary],
+    ['Last Watchdog Check', wd.last_check_at ? `${wd.last_check_at} (${wd.last_message || wd.last_outcome})` : 'Pending initial check'],
+  ];
+  for (const [k, v] of rows) {
+    meta.appendChild(
+      el('div', { className: 'kv-item' }, [
+        el('span', { className: 'kv-key', text: k }),
+        el('span', { className: 'kv-val mono', text: v }),
+      ])
+    );
+  }
+  msg.textContent = info.message || '';
+
+  if (online) {
+    timer.textContent = 'Signed In';
+    timer.className = 'pill pill-ok';
+    frame.classList.add('hidden');
+    img.removeAttribute('src');
+    ph.classList.remove('hidden');
+    qrMsg.textContent = 'QQ is online. QR code image is hidden automatically.';
+    state.lastNapcatQrUpdatedAt = 0;
+    stopNapCatQrPolling();
+    return;
+  }
+
+  if (info.qr_available) {
+    timer.textContent = `Ready · ~${info.qr_remaining_seconds || 0}s left`;
+    timer.className = 'pill pill-warn';
+    ph.classList.add('hidden');
+    frame.classList.remove('hidden');
+    if (info.qr_updated_at && info.qr_updated_at !== state.lastNapcatQrUpdatedAt) {
+      state.lastNapcatQrUpdatedAt = info.qr_updated_at;
+      img.src = `/api/qq/qr/image?t=${Date.now()}`;
+    } else if (!img.getAttribute('src')) {
+      img.src = `/api/qq/qr/image?t=${Date.now()}`;
+    }
+    qrMsg.textContent = 'Scan with mobile QQ. Status refreshes automatically every 3 seconds.';
+    startNapCatQrPolling();
+  } else if (info.restarting) {
+    timer.textContent = 'Starting...';
+    timer.className = 'pill pill-warn';
+    frame.classList.add('hidden');
+    ph.classList.remove('hidden');
+    qrMsg.textContent = 'Waiting for NapCat to reconnect or emit a fresh QR code...';
+    startNapCatQrPolling();
+  } else {
+    timer.textContent = 'No Active QR';
+    timer.className = 'pill pill-muted';
+    frame.classList.add('hidden');
+    ph.classList.remove('hidden');
+    qrMsg.textContent = 'Click "QR Sign-In / Refresh QR" to request a fresh login QR code.';
+    stopNapCatQrPolling();
+  }
+}
+
+async function loadNapCatLogin() {
+  const info = await apiFetch('/api/qq/status');
+  renderNapCatLogin(info);
+}
+
+function startNapCatQrPolling() {
+  if (state.napcatPollTimer || state.activeTab !== 'overview') return;
+  state.napcatPollTimer = setInterval(async () => {
+    if (state.activeTab !== 'overview') {
+      stopNapCatQrPolling();
+      return;
+    }
+    try {
+      const info = await apiFetch('/api/qq/status');
+      renderNapCatLogin(info);
+      if (info.online) {
+        stopNapCatQrPolling();
+        await loadOverview();
+      }
+    } catch (_) {
+      stopNapCatQrPolling();
+    }
+  }, 3000);
+}
+
+function stopNapCatQrPolling() {
+  if (state.napcatPollTimer) {
+    clearInterval(state.napcatPollTimer);
+    state.napcatPollTimer = null;
   }
 }
 
@@ -850,6 +988,7 @@ async function activateTab(tabName) {
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
   targetBtn.classList.add('active');
   state.activeTab = tabName;
+  if (tabName !== 'overview') stopNapCatQrPolling();
   targetPanel.classList.add('active');
   await refreshActiveTab();
 }
@@ -995,6 +1134,87 @@ function bindEvents() {
       refreshActiveTab();
     }
   });
+
+  // NapCat QQ Login & QR controls
+  const btnNapCatRefresh = $('btn-napcat-refresh');
+  if (btnNapCatRefresh) {
+    btnNapCatRefresh.addEventListener('click', async () => {
+      try {
+        await loadNapCatLogin();
+        showToast('QQ status updated');
+      } catch (err) {
+        showToast(`Status refresh failed: ${err.message}`);
+      }
+    });
+  }
+
+  async function doNapCatReconnect(force) {
+    const btn = $('btn-napcat-reconnect');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch('/api/qq/reconnect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: Boolean(force) }),
+      });
+      showToast(res.message || 'NapCat reconnect triggered');
+      if (res.status) renderNapCatLogin(res.status);
+      if (res.recovered) await loadOverview();
+    } catch (err) {
+      showToast(`Reconnect failed: ${err.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  const btnNapCatReconnect = $('btn-napcat-reconnect');
+  if (btnNapCatReconnect) {
+    btnNapCatReconnect.addEventListener('click', () => {
+      if (state.napcatOnline) {
+        openConfirm(
+          'Reconnect NapCat while online?',
+          'QQ is currently online. Restarting NapCat will briefly disconnect the bot for 10-20 seconds.',
+          () => doNapCatReconnect(true)
+        );
+      } else {
+        doNapCatReconnect(false);
+      }
+    });
+  }
+
+  async function doNapCatQr(forceRelogin) {
+    const btn = $('btn-napcat-qr');
+    if (btn) btn.disabled = true;
+    try {
+      state.lastNapcatQrUpdatedAt = 0;
+      const res = await apiFetch('/api/qq/qr/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force_relogin: Boolean(forceRelogin) }),
+      });
+      showToast(res.message || 'QR status updated');
+      if (res.status) renderNapCatLogin(res.status);
+    } catch (err) {
+      showToast(`QR refresh failed: ${err.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  const btnNapCatQr = $('btn-napcat-qr');
+  if (btnNapCatQr) {
+    btnNapCatQr.addEventListener('click', () => {
+      if (state.napcatOnline) {
+        openConfirm(
+          'Force re-login QR while online?',
+          'QQ is currently online. Restarting NapCat may interrupt active chats and require a QR scan if quick-login does not resume.',
+          () => doNapCatQr(true)
+        );
+      } else {
+        doNapCatQr(false);
+      }
+    });
+  }
 
   // QQ Music controls
   $('btn-qq-check').addEventListener('click', async () => {

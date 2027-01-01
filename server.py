@@ -20,6 +20,7 @@ from aiohttp import web
 
 import collectors
 import protected_routes
+from napcat_login import NapCatSessionManager
 from qqmusic_login import QQMusicQRManager
 
 PANEL_DIR = Path(__file__).resolve().parent
@@ -39,6 +40,7 @@ ALLOWED_STATIC = {
 }
 
 QQ_MGR_KEY = web.AppKey('qq_mgr', QQMusicQRManager)
+NAPCAT_MGR_KEY = web.AppKey('napcat_mgr', NapCatSessionManager)
 
 
 class SessionSigner:
@@ -181,6 +183,7 @@ def create_app(
     session_secret: str | None = None,
     bot_dir: Path | None = None,
     qr_manager: QQMusicQRManager | None = None,
+    napcat_manager: NapCatSessionManager | None = None,
 ) -> web.Application:
     panel_password = password if password is not None else os.environ.get('GMN_PANEL_PASSWORD', '')
     if not panel_password:
@@ -190,6 +193,7 @@ def create_app(
     limiter = LoginRateLimiter()
     resolved_bot_dir = bot_dir or collectors.BOT_DIR
     qq_mgr = qr_manager or QQMusicQRManager()
+    napcat_mgr = napcat_manager or NapCatSessionManager()
     ssh_url = _safe_https_url(os.environ.get('GMN_PANEL_SSH_URL', ''))
 
     def _auth_context(request: web.Request) -> tuple[bool, str | None, bool]:
@@ -237,6 +241,7 @@ def create_app(
 
     app = web.Application(middlewares=[security_middleware])
     app[QQ_MGR_KEY] = qq_mgr
+    app[NAPCAT_MGR_KEY] = napcat_mgr
 
     async def index(request: web.Request) -> web.StreamResponse:
         ctype, path = ALLOWED_STATIC['index.html']
@@ -340,8 +345,29 @@ def create_app(
         backup_task = asyncio.to_thread(collectors.collect_backup_and_report, resolved_bot_dir)
         qq_task = asyncio.to_thread(qq_mgr.get_status)
         ha_task = collectors.collect_home_assistant()
-        host, network, services, docker, napcat, food_map, backup_report, qqmusic, home_assistant = await asyncio.gather(
-            host_task, net_task, svc_task, docker_task, napcat_task, food_task, backup_task, qq_task, ha_task
+        napcat_session_task = napcat_mgr.get_status()
+        (
+            host,
+            network,
+            services,
+            docker,
+            napcat,
+            food_map,
+            backup_report,
+            qqmusic,
+            home_assistant,
+            napcat_session,
+        ) = await asyncio.gather(
+            host_task,
+            net_task,
+            svc_task,
+            docker_task,
+            napcat_task,
+            food_task,
+            backup_task,
+            qq_task,
+            ha_task,
+            napcat_session_task,
         )
         return web.json_response({
             'host': host,
@@ -349,6 +375,7 @@ def create_app(
             'services': services,
             'docker': docker,
             'napcat': napcat,
+            'napcat_session': napcat_session,
             'food_map': food_map,
             'backup_report': backup_report,
             'qqmusic': qqmusic,
@@ -460,9 +487,56 @@ def create_app(
             return web.Response(status=204)
         return web.Response(body=png, headers={'Content-Type': 'image/png', 'Cache-Control': 'no-store'})
 
+    async def _read_optional_json(request: web.Request) -> tuple[dict[str, Any] | None, web.Response | None]:
+        if request.content_length is not None and request.content_length > MAX_AUTH_JSON_BYTES:
+            return None, web.json_response({'error': 'bad_request', 'message': 'Request body too large'}, status=413)
+        raw_body = await small_body(request)
+        if len(raw_body) > MAX_AUTH_JSON_BYTES:
+            return None, web.json_response({'error': 'bad_request', 'message': 'Request body too large'}, status=413)
+        if not raw_body.strip():
+            return {}, None
+        try:
+            parsed = json.loads(raw_body.decode('utf-8'))
+        except Exception:
+            return None, web.json_response({'error': 'bad_request', 'message': 'Malformed JSON request'}, status=400)
+        if not isinstance(parsed, dict):
+            return None, web.json_response({'error': 'bad_request', 'message': 'JSON object expected'}, status=400)
+        return parsed, None
+
+    async def api_napcat_status(request: web.Request) -> web.Response:
+        data = await napcat_mgr.get_status()
+        return web.json_response(data)
+
+    async def api_napcat_qr_image(request: web.Request) -> web.StreamResponse:
+        png = await napcat_mgr.get_qr_png()
+        if not png:
+            return web.Response(status=204)
+        return web.Response(body=png, headers={'Content-Type': 'image/png', 'Cache-Control': 'no-store'})
+
+    async def api_napcat_reconnect(request: web.Request) -> web.Response:
+        body, err_resp = await _read_optional_json(request)
+        if err_resp is not None:
+            return err_resp
+        force = bool((body or {}).get('force', False))
+        res = await napcat_mgr.trigger_reconnect(force=force)
+        return web.json_response(res, status=int(res.get('status_code', 200)))
+
+    async def api_napcat_qr_refresh(request: web.Request) -> web.Response:
+        body, err_resp = await _read_optional_json(request)
+        if err_resp is not None:
+            return err_resp
+        force_relogin = bool((body or {}).get('force_relogin', False))
+        res = await napcat_mgr.refresh_qr(force_relogin=force_relogin)
+        return web.json_response(res, status=int(res.get('status_code', 200)))
+
+    async def on_startup(application: web.Application) -> None:
+        napcat_mgr.start_watchdog()
+
     async def on_shutdown(application: web.Application) -> None:
+        await napcat_mgr.stop_watchdog()
         await asyncio.to_thread(qq_mgr.stop_qr)
 
+    app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
 
     app.router.add_get('/', index)
@@ -477,6 +551,10 @@ def create_app(
     app.router.add_get('/api/activity', api_activity)
     app.router.add_get('/api/logs', api_logs)
     app.router.add_post('/api/services/{unit}/restart', api_service_restart)
+    app.router.add_get('/api/qq/status', api_napcat_status)
+    app.router.add_get('/api/qq/qr/image', api_napcat_qr_image)
+    app.router.add_post('/api/qq/reconnect', api_napcat_reconnect)
+    app.router.add_post('/api/qq/qr/refresh', api_napcat_qr_refresh)
     app.router.add_get('/api/qqmusic/status', api_qq_status)
     app.router.add_post('/api/qqmusic/check', api_qq_check)
     app.router.add_post('/api/qqmusic/qr/start', api_qq_qr_start)
