@@ -451,6 +451,20 @@ class ModelRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row['p50_ms'], 2505)
         self.assertEqual(row['max_ms'], 5000)
 
+    def test_clamp_model_route_lines_strict_whitelist(self):
+        self.assertEqual(collectors.clamp_model_route_lines(None), 600)
+        self.assertEqual(collectors.clamp_model_route_lines(''), 600)
+        self.assertEqual(collectors.clamp_model_route_lines('abc'), 600)
+        self.assertEqual(collectors.clamp_model_route_lines('300'), 300)
+        self.assertEqual(collectors.clamp_model_route_lines('600'), 600)
+        self.assertEqual(collectors.clamp_model_route_lines('1000'), 1000)
+        self.assertEqual(collectors.clamp_model_route_lines('-5'), 300)
+        self.assertEqual(collectors.clamp_model_route_lines('0'), 300)
+        self.assertEqual(collectors.clamp_model_route_lines('120'), 300)
+        self.assertEqual(collectors.clamp_model_route_lines('99999'), 1000)
+        self.assertEqual(collectors.clamp_model_route_lines('400'), 300)
+        self.assertEqual(collectors.clamp_model_route_lines('850'), 1000)
+
 
 class RepositoryHygieneTests(unittest.TestCase):
     def test_architecture_svg_is_valid_xml(self):

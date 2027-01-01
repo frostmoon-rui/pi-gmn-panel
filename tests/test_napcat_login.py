@@ -243,6 +243,42 @@ class NapCatHTTPTests(AioHTTPTestCase):
             self.assertEqual(img_ok.headers.get('Cache-Control'), 'no-store')
             self.assertEqual(await img_ok.read(), VALID_PNG)
 
+    async def test_watchdog_unlock_requires_auth_csrf_and_never_restarts_container(self):
+        # Unauthenticated request returns 401 with no-store
+        unauth = await self.client.post('/api/qq/watchdog/unlock', json={})
+        self.assertEqual(unauth.status, 401)
+        self.assertIn('no-store', unauth.headers.get('Cache-Control', ''))
+
+        login = await self.client.post('/api/auth/login', json={'password': 'test-panel-password-123'})
+        self.assertEqual(login.status, 200)
+        csrf = (await login.json())['csrf_token']
+
+        # Missing CSRF returns 403
+        no_csrf = await self.client.post('/api/qq/watchdog/unlock', json={})
+        self.assertEqual(no_csrf.status, 403)
+
+        # Seed locked state + active cooldown
+        self._napcat._state['manual_locked'] = True
+        self._napcat._state['attempts_since_online'] = 1
+        self._napcat._state['last_restart_ts'] = time.time()
+        with (
+            patch.object(self._napcat, '_container_running', AsyncMock(return_value=(True, 'running'))),
+            patch.object(self._napcat, '_probe_napcat', AsyncMock(return_value={'online': False})),
+            patch.object(self._napcat, '_read_recent_logs', AsyncMock(return_value='')),
+            patch.object(self._napcat, '_probe_qr_meta', AsyncMock(return_value={'exists': False, 'mtime': 0, 'size': 0, 'age_seconds': None, 'fresh': False})),
+            patch.object(self._napcat, '_restart_container', AsyncMock(return_value=(True, 'ok'))) as restart_mock,
+        ):
+            resp = await self.client.post('/api/qq/watchdog/unlock', json={}, headers={'X-CSRF-Token': csrf})
+            self.assertEqual(resp.status, 200)
+            self.assertIn('no-store', resp.headers.get('Cache-Control', ''))
+            data = await resp.json()
+            self.assertTrue(data['ok'])
+            self.assertTrue(data['unlocked'])
+            self.assertFalse(data['status']['watchdog']['manual_locked'])
+            self.assertEqual(data['status']['watchdog']['cooldown_remaining_s'], 0)
+            self.assertEqual(data['status']['watchdog']['attempts_since_online'], 0)
+            restart_mock.assert_not_awaited()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -594,6 +594,45 @@ body { background: radial-gradient(ellipse at top left, #18374a 0, var(--bg) 52%
   font-size: 13px;
   color: var(--muted);
 }
+.routes-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.routes-controls select {
+  background: #0d1422;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.usage-alert-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  font-size: 13px;
+}
+.usage-alert-warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+}
+.usage-alert-danger {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.15);
+}
+.usage-alert-text {
+  min-width: 0;
+  word-break: break-word;
+}
 
 #tab-controls form, .control-row { display: flex; flex-wrap: wrap; gap: .6rem; margin-block: .85rem; align-items: center; }
 #tab-controls input { min-width: 0; max-width: 100%; flex: 1 1 12rem; }

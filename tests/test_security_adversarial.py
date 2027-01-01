@@ -606,13 +606,34 @@ class ModelRouteAdversarialTests(AioHTTPTestCase):
         html = (PANEL_DIR / 'static' / 'index.html').read_text(encoding='utf-8')
         js = (PANEL_DIR / 'static' / 'app.js').read_text(encoding='utf-8')
         css = (PANEL_DIR / 'static' / 'style.css').read_text(encoding='utf-8')
-        for required_id in ('routes-heading', 'routes-status-pill', 'routes-summary', 'routes-tbody', 'routes-fallbacks-list', 'routes-circuits-list'):
+        for required_id in (
+            'routes-heading', 'routes-status-pill', 'routes-summary', 'routes-tbody',
+            'routes-fallbacks-list', 'routes-circuits-list',
+            'routes-lines', 'btn-routes-refresh',
+            'usage-alert-bar', 'usage-alert-text', 'usage-alert-pill',
+            'btn-napcat-unlock',
+        ):
             self.assertIn(f'id="{required_id}"', html)
-        for required_fn in ('renderModelRoutes', 'loadModelRoutes', 'void loadModelRoutes(signal, seq)'):
+        for required_fn in (
+            'renderModelRoutes', 'loadModelRoutes', 'void loadModelRoutes(signal, seq)',
+            'renderUsageAlertBar', 'routesAbortController', '/api/qq/watchdog/unlock',
+        ):
             self.assertIn(required_fn, js)
         for forbidden_sink in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write'):
             self.assertNotIn(forbidden_sink, js)
         self.assertIn('aspect-ratio: 1 / 1', css)
+
+    async def test_model_routes_lines_query_clamping(self):
+        login = await self.client.post('/api/auth/login', json={'password': self._password})
+        self.assertEqual(login.status, 200)
+        from unittest.mock import AsyncMock
+        with patch.object(collectors, '_run_cmd', new=AsyncMock(return_value=(0, '', ''))) as cmd_mock:
+            for query, expected in [('300', '300'), ('600', '600'), ('1000', '1000'), ('1', '300'), ('99999', '1000'), ('bad', '600')]:
+                resp = await self.client.get(f'/api/model-routes?lines={query}')
+                self.assertEqual(resp.status, 200)
+                body = await resp.json()
+                self.assertEqual(str(body['window_lines']), expected)
+                self.assertIn(expected, cmd_mock.call_args.args)
 
 
 if __name__ == '__main__':

@@ -98,6 +98,7 @@
               <div class="btn-row">
                 <button id="btn-napcat-reconnect" type="button" class="btn btn-primary">Quick Reconnect</button>
                 <button id="btn-napcat-qr" type="button" class="btn btn-secondary">QR Sign-In / Refresh QR</button>
+                <button id="btn-napcat-unlock" type="button" class="btn btn-ghost hidden">Unlock Watchdog</button>
                 <button id="btn-napcat-refresh" type="button" class="btn btn-ghost">Refresh Status</button>
               </div>
             </div>
@@ -229,6 +230,10 @@
       <!-- Tab 3: Autonomy & AI -->
       <section id="tab-autonomy" class="tab-panel">
         <div class="kpi-grid" id="autonomy-kpis"></div>
+        <div id="usage-alert-bar" class="usage-alert-bar hidden" role="status" aria-live="polite">
+          <div id="usage-alert-text" class="usage-alert-text"></div>
+          <span id="usage-alert-pill" class="pill pill-muted">Within budget</span>
+        </div>
         <section class="card" aria-labelledby="diag-heading">
           <div class="card-head wrap">
             <h2 id="diag-heading">Autonomy &amp; Memory Diagnostics (Read-Only)</h2>
@@ -251,7 +256,15 @@
         <section class="card" aria-labelledby="routes-heading">
           <div class="card-head wrap">
             <h2 id="routes-heading">Model Route &amp; Fallback Health</h2>
-            <span id="routes-status-pill" class="pill pill-muted">Waiting</span>
+            <div class="routes-controls">
+              <select id="routes-lines" aria-label="Sample window lines">
+                <option value="300">300 lines</option>
+                <option value="600" selected>600 lines</option>
+                <option value="1000">1000 lines</option>
+              </select>
+              <button id="btn-routes-refresh" type="button" class="btn btn-ghost btn-sm">Refresh routes</button>
+              <span id="routes-status-pill" class="pill pill-muted">Waiting</span>
+            </div>
           </div>
           <p id="routes-summary" class="muted" role="status">Reading model route telemetry…</p>
           <div class="table-wrap">

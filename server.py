@@ -393,7 +393,8 @@ def create_app(
         return web.json_response(data)
 
     async def api_model_routes(request: web.Request) -> web.Response:
-        data = await collectors.collect_model_routes(lines=600)
+        window = collectors.clamp_model_route_lines(request.query.get('lines'))
+        data = await collectors.collect_model_routes(lines=window)
         return web.json_response(data)
 
     async def api_config(request: web.Request) -> web.Response:
@@ -535,6 +536,10 @@ def create_app(
         res = await napcat_mgr.refresh_qr(force_relogin=force_relogin)
         return web.json_response(res, status=int(res.get('status_code', 200)))
 
+    async def api_napcat_watchdog_unlock(request: web.Request) -> web.Response:
+        res = await napcat_mgr.unlock_watchdog()
+        return web.json_response(res, status=int(res.get('status_code', 200)))
+
     async def on_startup(application: web.Application) -> None:
         napcat_mgr.start_watchdog()
 
@@ -562,6 +567,7 @@ def create_app(
     app.router.add_get('/api/qq/qr/image', api_napcat_qr_image)
     app.router.add_post('/api/qq/reconnect', api_napcat_reconnect)
     app.router.add_post('/api/qq/qr/refresh', api_napcat_qr_refresh)
+    app.router.add_post('/api/qq/watchdog/unlock', api_napcat_watchdog_unlock)
     app.router.add_get('/api/qqmusic/status', api_qq_status)
     app.router.add_post('/api/qqmusic/check', api_qq_check)
     app.router.add_post('/api/qqmusic/qr/start', api_qq_qr_start)

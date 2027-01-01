@@ -11,6 +11,8 @@ const state = {
   confirmAction: null,
   tabAbortController: null,
   tabRequestSeq: 0,
+  routesAbortController: null,
+  routesRequestSeq: 0,
   needsPageReloadOnReconnect: false,
 };
 
@@ -416,6 +418,10 @@ function renderNapCatLogin(info) {
     );
   }
   msg.textContent = info.message || '';
+  const unlockBtn = $('btn-napcat-unlock');
+  if (unlockBtn) {
+    unlockBtn.classList.toggle('hidden', !Boolean(wd.manual_locked));
+  }
 
   if (online) {
     timer.textContent = 'Signed In';
@@ -664,6 +670,60 @@ function renderAutonomyDiagnostics(diag) {
   }
 }
 
+function beijingDayAndHour(nowMs = Date.now()) {
+  const shifted = new Date(nowMs + 8 * 3600 * 1000);
+  const iso = shifted.toISOString();
+  return { day: iso.slice(0, 10), hour: iso.slice(0, 13).replace('T', ' ') };
+}
+
+function renderUsageAlertBar(usage) {
+  const bar = $('usage-alert-bar');
+  const txt = $('usage-alert-text');
+  const pill = $('usage-alert-pill');
+  if (!bar || !txt || !pill) return;
+
+  const info = usage && typeof usage === 'object' ? usage : {};
+  const budget = Number(info.daily_budget_points ?? 100);
+  const dailyRows = Array.isArray(info.daily) ? info.daily : [];
+  const hourlyRows = Array.isArray(info.hourly) ? info.hourly : [];
+  const { day: todayKey, hour: hourKey } = beijingDayAndHour();
+
+  const todayRow = dailyRows.find((d) => d && !String(d.day || '').includes('/') && String(d.day) === todayKey);
+  const todayUsed = todayRow ? Number(todayRow.points || 0) : 0;
+  const remaining = Math.max(0, Math.round((budget - todayUsed) * 100) / 100);
+  let hourUsed = 0;
+  for (const row of hourlyRows) {
+    if (!row) continue;
+    const hNorm = String(row.hour || '').replace('T', ' ').slice(0, 13);
+    if (hNorm === hourKey) {
+      hourUsed += Number(row.points || 0);
+    }
+  }
+  hourUsed = Math.round(hourUsed * 100) / 100;
+
+  const exhausted = budget > 0 && remaining <= 0;
+  const lowRemaining = budget > 0 && remaining < budget * 0.2;
+  const highBurn = budget > 0 && hourUsed > budget * 0.4;
+
+  bar.classList.remove('hidden', 'usage-alert-warn', 'usage-alert-danger');
+  if (exhausted) {
+    bar.classList.add('usage-alert-danger');
+    pill.textContent = 'Daily cap reached';
+    pill.className = 'pill pill-bad';
+  } else if (highBurn || lowRemaining) {
+    bar.classList.add('usage-alert-warn');
+    pill.textContent = highBurn && lowRemaining
+      ? 'High burn & low quota'
+      : highBurn ? 'High hourly burn' : 'Low remaining';
+    pill.className = 'pill pill-warn';
+  } else {
+    pill.textContent = 'Within budget';
+    pill.className = 'pill pill-ok';
+  }
+
+  txt.textContent = `Today (${todayKey} UTC+8): ${todayUsed} / ${budget} pts used · Remaining: ${remaining} pts · Current hour: ${hourUsed} pts`;
+}
+
 /* ---------- Render Autonomy & Usage ---------- */
 function renderAutonomy(data) {
   const { autonomy, usage, media } = data;
@@ -671,6 +731,7 @@ function renderAutonomy(data) {
   $('autonomy-version-pill').textContent = `gmn-autonomy v${autonomy.version}`;
   $('usage-budget-pill').textContent = `Daily budget: ${usage.daily_budget_points} pts`;
   renderAutonomyDiagnostics(autonomy.diagnostics);
+  renderUsageAlertBar(usage);
 
   const kpis = [
     ['Long-term Memories', c.memories ?? 0, `v3 memories: ${c.social_memories_v3 ?? 0}`],
@@ -834,6 +895,10 @@ function beginTabRequest() {
   if (state.tabAbortController) {
     state.tabAbortController.abort();
   }
+  if (state.routesAbortController) {
+    state.routesAbortController.abort();
+    state.routesAbortController = null;
+  }
   const controller = new AbortController();
   state.tabAbortController = controller;
   const seq = ++state.tabRequestSeq;
@@ -993,15 +1058,38 @@ function renderModelRoutes(data) {
   }
 }
 
-async function loadModelRoutes(signal, seq = state.tabRequestSeq) {
+function selectedRouteLines() {
+  const sel = $('routes-lines');
+  const val = sel ? Number(sel.value) : 600;
+  return val === 300 || val === 1000 ? val : 600;
+}
+
+async function loadModelRoutes(parentSignal, seq = state.tabRequestSeq) {
+  if (state.routesAbortController) {
+    state.routesAbortController.abort();
+  }
+  const controller = new AbortController();
+  state.routesAbortController = controller;
+  const routeSeq = ++state.routesRequestSeq;
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort();
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const lines = selectedRouteLines();
   try {
-    const data = await apiFetch('/api/model-routes', { signal });
-    if (!isCurrentTabRequest(seq, 'autonomy')) return;
+    const data = await apiFetch(`/api/model-routes?lines=${encodeURIComponent(String(lines))}`, { signal: controller.signal });
+    if (routeSeq !== state.routesRequestSeq || !isCurrentTabRequest(seq, 'autonomy')) return;
     renderModelRoutes(data);
   } catch (err) {
     if (isAbortError(err)) return;
-    if (isCurrentTabRequest(seq, 'autonomy')) {
+    if (routeSeq === state.routesRequestSeq && isCurrentTabRequest(seq, 'autonomy')) {
       renderModelRoutes({ available: false, status: 'unavailable' });
+    }
+  } finally {
+    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    if (state.routesAbortController === controller) {
+      state.routesAbortController = null;
     }
   }
 }
@@ -1327,6 +1415,49 @@ function bindEvents() {
         );
       } else {
         doNapCatQr(false);
+      }
+    });
+  }
+
+  const btnNapCatUnlock = $('btn-napcat-unlock');
+  if (btnNapCatUnlock) {
+    btnNapCatUnlock.addEventListener('click', () => {
+      openConfirm(
+        'Unlock NapCat watchdog?',
+        'Clear the manual lockout and cooldown timer without restarting NapCat?',
+        async () => {
+          btnNapCatUnlock.disabled = true;
+          try {
+            const res = await apiFetch('/api/qq/watchdog/unlock', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({}),
+            });
+            showToast(res.message || 'Watchdog unlocked');
+            if (res.status) renderNapCatLogin(res.status);
+          } catch (err) {
+            showToast(`Unlock failed: ${err.message}`);
+          } finally {
+            btnNapCatUnlock.disabled = false;
+          }
+        }
+      );
+    });
+  }
+
+  const routesLinesSel = $('routes-lines');
+  if (routesLinesSel) {
+    routesLinesSel.addEventListener('change', () => {
+      if (state.activeTab === 'autonomy') {
+        void loadModelRoutes(state.tabAbortController ? state.tabAbortController.signal : null, state.tabRequestSeq);
+      }
+    });
+  }
+  const btnRoutesRefresh = $('btn-routes-refresh');
+  if (btnRoutesRefresh) {
+    btnRoutesRefresh.addEventListener('click', () => {
+      if (state.activeTab === 'autonomy') {
+        void loadModelRoutes(state.tabAbortController ? state.tabAbortController.signal : null, state.tabRequestSeq);
       }
     });
   }

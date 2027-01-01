@@ -525,6 +525,23 @@ class NapCatSessionManager:
             finally:
                 self._restarting = False
 
+    async def unlock_watchdog(self) -> dict[str, Any]:
+        """Clear manual_locked and reset cooldown after operator confirmation without restarting."""
+        async with self._lock:
+            self._state['manual_locked'] = False
+            self._state['attempts_since_online'] = 0
+            self._state['last_restart_ts'] = 0.0
+            self._state['last_outcome'] = 'manual_unlocked'
+            self._state['last_message'] = 'Watchdog lock and cooldown cleared by operator (no restart triggered)'
+            self._save_state()
+            return {
+                'ok': True,
+                'status_code': 200,
+                'unlocked': True,
+                'message': 'Watchdog lock and cooldown cleared. No container restart was triggered.',
+                'status': await self.get_status(),
+            }
+
     async def run_watchdog_once(self) -> dict[str, Any]:
         """Execute one bounded, anti-risk-control watchdog check."""
         async with self._lock:

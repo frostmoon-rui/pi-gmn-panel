@@ -71,6 +71,7 @@ SAFE_DAY_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
 MAX_ROUTE_LOG_LINE_LEN = 512
 MAX_ROUTE_LATENCY_MS = 600_000.0
+ALLOWED_ROUTE_WINDOWS = (300, 600, 1000)
 MODEL_ROUTE_LINE_RE = re.compile(
     r'^\[Model route\]\s+'
     r'(?P<model>[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63})\s+'
@@ -1133,9 +1134,26 @@ def parse_model_routes(output: str) -> dict[str, Any]:
     }
 
 
+def clamp_model_route_lines(raw: Any) -> int:
+    """Strictly clamp requested journalctl sample window to (300, 600, 1000)."""
+    if raw is None or raw == '':
+        return 600
+    try:
+        val = int(str(raw).strip())
+    except (ValueError, TypeError):
+        return 600
+    if val in ALLOWED_ROUTE_WINDOWS:
+        return val
+    if val < ALLOWED_ROUTE_WINDOWS[0]:
+        return ALLOWED_ROUTE_WINDOWS[0]
+    if val > ALLOWED_ROUTE_WINDOWS[-1]:
+        return ALLOWED_ROUTE_WINDOWS[-1]
+    return min(ALLOWED_ROUTE_WINDOWS, key=lambda w: (abs(w - val), w))
+
+
 async def collect_model_routes(lines: int = 600) -> dict[str, Any]:
     """Read last N lines of gmn-bot.service journalctl and return aggregated route telemetry only."""
-    bounded = max(10, min(int(lines), 1000))
+    bounded = clamp_model_route_lines(lines)
     rc, output, _ = await _run_cmd(
         'journalctl', '-u', 'gmn-bot.service', '-n', str(bounded), '--no-pager', '-o', 'cat',
         timeout=6.0,
@@ -1145,6 +1163,7 @@ async def collect_model_routes(lines: int = 600) -> dict[str, Any]:
             'available': False,
             'status': 'unavailable',
             'error': 'journal_unavailable',
+            'window_lines': bounded,
             'sample_lines': 0,
             'models': [],
             'fallbacks': [],
@@ -1161,4 +1180,6 @@ async def collect_model_routes(lines: int = 600) -> dict[str, Any]:
                 'circuits': 0,
             },
         }
-    return parse_model_routes(output)
+    parsed = parse_model_routes(output)
+    parsed['window_lines'] = bounded
+    return parsed
