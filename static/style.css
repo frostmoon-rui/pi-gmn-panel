@@ -584,6 +584,16 @@ body { background: radial-gradient(ellipse at top left, #18374a 0, var(--bg) 52%
 .diag-chip strong {
   color: var(--primary);
 }
+.routes-meta-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+}
+.routes-subhead {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
 
 #tab-controls form, .control-row { display: flex; flex-wrap: wrap; gap: .6rem; margin-block: .85rem; align-items: center; }
 #tab-controls input { min-width: 0; max-width: 100%; flex: 1 1 12rem; }
@@ -627,8 +637,9 @@ body { background: radial-gradient(ellipse at top left, #18374a 0, var(--bg) 52%
 .napcat-qr-img {
   display: block;
   width: 220px;
-  height: 220px;
   max-width: 100%;
+  aspect-ratio: 1 / 1;
+  height: auto;
   object-fit: contain;
   image-rendering: pixelated;
 }

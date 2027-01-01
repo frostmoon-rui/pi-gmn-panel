@@ -11,6 +11,7 @@ Standalone `aiohttp` operations dashboard and headless QQ Music QR sign-in servi
 ## Features
 
 - **Conversation diagnostics** under Autonomy & Models show vision attempts, local OCR fallback, speech receipts and chime decisions from the last 400 journal entries. The authenticated activity endpoint sends only counts. A retry can produce multiple events. A missing journal is shown separately from an empty sample.
+- **Model route & fallback health** (`GET /api/model-routes`) aggregates the last 600 lines of `gmn-bot.service` journal entries using strictly anchored regexes for `[Model route]`, `[Chat fallback]`, and `[Model circuit]` markers. Returns per-model totals, outcome buckets (`ok`, `timeout`, `429`, `5xx`, `budget_exhausted`, `other_error`), `p50_ms` / `max_ms` latency, fallback/circuit counts, and a `healthy` / `degraded` / `unavailable` status badge with zero raw log text (`Cache-Control: no-store`).
 
 - **Read-only host & bot overview**: CPU load/temperature, memory/swap/disk meters, NetworkManager Wi-Fi priority, systemd service state, Docker containers, NapCat OneBot online status, food atlas probe, Home Assistant DNS/entity health, album backup status, and nightly report state.
 - **Read-only SQLite WAL snapshots**: Inspects `autonomy.local.sqlite3`, `auto_evolution.local.sqlite3`, `paid_gemini_usage.sqlite3`, `vision_cache.sqlite3`, and `stickers/index.sqlite3` with `mode=ro` and `PRAGMA query_only = ON`, falling back to temporary snapshot copies when the bot directory is mounted read-only.

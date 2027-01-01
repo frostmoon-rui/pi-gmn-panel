@@ -69,6 +69,30 @@ SAFE_METRIC_RE = re.compile(r'^[A-Za-z0-9_.:/-]{1,64}$')
 SAFE_STATUS_RE = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
 SAFE_DAY_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
+MAX_ROUTE_LOG_LINE_LEN = 512
+MAX_ROUTE_LATENCY_MS = 600_000.0
+MODEL_ROUTE_LINE_RE = re.compile(
+    r'^\[Model route\]\s+'
+    r'(?P<model>[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63})\s+'
+    r'(?P<kind>[A-Za-z][A-Za-z0-9_-]{0,31})\s+'
+    r'(?P<status>[A-Za-z0-9_-]{1,32})\s+'
+    r'(?P<code>[A-Za-z0-9_.:/-]{1,48})\s+'
+    r'(?P<ms>\d{1,7}(?:\.\d{1,3})?)\s*ms$'
+)
+CHAT_FALLBACK_LINE_RE = re.compile(
+    r'^\[Chat fallback\]\s+'
+    r'(?P<provider>[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63})'
+    r'(?:\s+[^<>]{0,160})?$'
+)
+MODEL_CIRCUIT_LINE_RE = re.compile(
+    r'^\[Model circuit\]\s+'
+    r'(?P<model>[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63})\s+'
+    r'(?P<state>open|opened|closed|half-open|half_open|cooldown|tripped|recovered)'
+    r'(?:\s+[^<>]{0,120})?$',
+    re.IGNORECASE,
+)
+_CTRL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f]')
+
 DIAGNOSTIC_TABLES = (
     'social_reviews',
     'social_memories_v3',
@@ -958,3 +982,181 @@ async def restart_service(unit: str) -> dict[str, Any]:
         'unit': unit,
         'message': (out or err or ('Restarted ' + unit)).strip(),
     }
+
+
+def _classify_route_outcome(status: str, code: str) -> str:
+    st = status.strip().lower()
+    cd = code.strip().lower()
+    if st in ('ok', 'success'):
+        return 'ok'
+    if 'budget' in st or 'budget' in cd or 'quota' in st or 'quota' in cd:
+        return 'budget_exhausted'
+    if cd == '429' or st == '429' or 'rate' in st:
+        return 'rate_limited'
+    if re.fullmatch(r'5\d\d', cd) or st in ('5xx', 'server_error'):
+        return 'server_error'
+    if 'timeout' in st or 'timeout' in cd or cd == '408':
+        return 'timeout'
+    return 'other_error'
+
+
+def _median_ms(samples: list[float]) -> float | int | None:
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    mid = len(ordered) // 2
+    val = ordered[mid] if len(ordered) % 2 == 1 else (ordered[mid - 1] + ordered[mid]) / 2.0
+    rounded = round(val, 1)
+    return int(rounded) if rounded.is_integer() else rounded
+
+
+def _max_ms(samples: list[float]) -> float | int | None:
+    if not samples:
+        return None
+    rounded = round(max(samples), 1)
+    return int(rounded) if rounded.is_integer() else rounded
+
+
+def parse_model_routes(output: str) -> dict[str, Any]:
+    """Parse strictly anchored model route, fallback, and circuit markers without exposing raw logs."""
+    lines = [line for line in output.splitlines() if line and not line.startswith('-- ')]
+    per_model: dict[str, dict[str, Any]] = {}
+    latencies: dict[str, list[float]] = {}
+    fallback_counts: dict[str, int] = {}
+    circuit_counts: dict[tuple[str, str], int] = {}
+
+    for line in lines:
+        if len(line) > MAX_ROUTE_LOG_LINE_LEN or _CTRL_CHAR_RE.search(line):
+            continue
+        rm = MODEL_ROUTE_LINE_RE.fullmatch(line)
+        if rm:
+            model = rm.group('model')
+            try:
+                ms = float(rm.group('ms'))
+            except ValueError:
+                continue
+            if not (0.0 <= ms <= MAX_ROUTE_LATENCY_MS):
+                continue
+            bucket = _classify_route_outcome(rm.group('status'), rm.group('code'))
+            stats = per_model.setdefault(
+                model,
+                {
+                    'model': model,
+                    'total': 0,
+                    'ok': 0,
+                    'timeout': 0,
+                    'rate_limited': 0,
+                    'server_error': 0,
+                    'budget_exhausted': 0,
+                    'other_error': 0,
+                },
+            )
+            stats['total'] += 1
+            stats[bucket] += 1
+            latencies.setdefault(model, []).append(ms)
+            continue
+
+        fm = CHAT_FALLBACK_LINE_RE.fullmatch(line)
+        if fm:
+            provider = fm.group('provider')
+            fallback_counts[provider] = fallback_counts.get(provider, 0) + 1
+            continue
+
+        cm = MODEL_CIRCUIT_LINE_RE.fullmatch(line)
+        if cm:
+            model = cm.group('model')
+            raw_state = cm.group('state').lower()
+            norm_state = {
+                'opened': 'open',
+                'half_open': 'half-open',
+            }.get(raw_state, raw_state)
+            key = (model, norm_state)
+            circuit_counts[key] = circuit_counts.get(key, 0) + 1
+
+    models: list[dict[str, Any]] = []
+    totals = {
+        'routes': 0,
+        'ok': 0,
+        'timeout': 0,
+        'rate_limited': 0,
+        'server_error': 0,
+        'budget_exhausted': 0,
+        'other_error': 0,
+        'fallbacks': sum(fallback_counts.values()),
+        'circuits': sum(circuit_counts.values()),
+    }
+    for model, stats in per_model.items():
+        ms_list = latencies.get(model, [])
+        row = dict(stats, p50_ms=_median_ms(ms_list), max_ms=_max_ms(ms_list))
+        models.append(row)
+        totals['routes'] += stats['total']
+        for k in ('ok', 'timeout', 'rate_limited', 'server_error', 'budget_exhausted', 'other_error'):
+            totals[k] += stats[k]
+    models.sort(key=lambda item: (-item['total'], item['model']))
+
+    fallbacks = [
+        {'provider': provider, 'count': count}
+        for provider, count in sorted(fallback_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    circuits = [
+        {'model': model, 'state': state, 'count': count}
+        for (model, state), count in sorted(circuit_counts.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))
+    ]
+
+    total_errors = (
+        totals['timeout']
+        + totals['rate_limited']
+        + totals['server_error']
+        + totals['budget_exhausted']
+        + totals['other_error']
+    )
+    has_open_circuit = any(c['state'] in ('open', 'tripped', 'cooldown') for c in circuits)
+    if (
+        (totals['routes'] > 0 and (total_errors / totals['routes'] >= 0.15 or total_errors >= 3))
+        or totals['fallbacks'] > 0
+        or has_open_circuit
+    ):
+        status = 'degraded'
+    else:
+        status = 'healthy'
+
+    return {
+        'available': True,
+        'status': status,
+        'sample_lines': len(lines),
+        'models': models,
+        'fallbacks': fallbacks,
+        'circuits': circuits,
+        'totals': totals,
+    }
+
+
+async def collect_model_routes(lines: int = 600) -> dict[str, Any]:
+    """Read last N lines of gmn-bot.service journalctl and return aggregated route telemetry only."""
+    bounded = max(10, min(int(lines), 1000))
+    rc, output, _ = await _run_cmd(
+        'journalctl', '-u', 'gmn-bot.service', '-n', str(bounded), '--no-pager', '-o', 'cat',
+        timeout=6.0,
+    )
+    if rc != 0:
+        return {
+            'available': False,
+            'status': 'unavailable',
+            'error': 'journal_unavailable',
+            'sample_lines': 0,
+            'models': [],
+            'fallbacks': [],
+            'circuits': [],
+            'totals': {
+                'routes': 0,
+                'ok': 0,
+                'timeout': 0,
+                'rate_limited': 0,
+                'server_error': 0,
+                'budget_exhausted': 0,
+                'other_error': 0,
+                'fallbacks': 0,
+                'circuits': 0,
+            },
+        }
+    return parse_model_routes(output)

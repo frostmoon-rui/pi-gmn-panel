@@ -554,5 +554,66 @@ class FilesystemCollectorAndFrontendXSSAdversarialTests(unittest.IsolatedAsyncio
             self.assertEqual([m['metric'] for m in res['gating_counts']], ['safe_gate_reason'])
 
 
+class ModelRouteAdversarialTests(AioHTTPTestCase):
+    async def get_application(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._password = secrets.token_hex(16)
+        return server.create_app(
+            password=self._password,
+            session_secret='c' * 64,
+            bot_dir=Path(self._tmp.name),
+            qr_manager=MagicMock(),
+        )
+
+    async def tearDownAsync(self):
+        await super().tearDownAsync()
+        self._tmp.cleanup()
+
+    async def test_model_routes_requires_auth_and_sets_no_store(self):
+        unauth = await self.client.get('/api/model-routes')
+        self.assertEqual(unauth.status, 401)
+        self.assertIn('no-store', unauth.headers.get('Cache-Control', ''))
+
+        login = await self.client.post('/api/auth/login', json={'password': self._password})
+        self.assertEqual(login.status, 200)
+        fake_logs = '\n'.join([
+            '[Model route] gemini-helium chat ok 200 950 ms',
+            '[Model route] gemini-helium chat timeout TimeoutError 8000 ms',
+            '[Chat fallback] mimo SECRET_CHAT_BODY_MUST_NOT_APPEAR',
+            '[Group 99999] [Model route] spoofed chat error 503 10 ms',
+            ' [Model route] leading-space chat error 429 10 ms',
+            '[Model route] <script>alert(1)</script> chat ok 200 10 ms',
+            '[Model route] ok-model chat ok 200 10 ms extra-injected-text',
+            '[Model route] huge-ms chat ok 200 999999 ms',
+            '[Model route] ' + ('x' * 520) + ' chat ok 200 10 ms',
+            '[Model route] ctrl\x07model chat ok 200 10 ms',
+        ])
+        from unittest.mock import AsyncMock
+        with patch.object(collectors, '_run_cmd', new=AsyncMock(return_value=(0, fake_logs, ''))):
+            resp = await self.client.get('/api/model-routes')
+            self.assertEqual(resp.status, 200)
+            self.assertIn('no-store', resp.headers.get('Cache-Control', ''))
+            payload = await resp.json()
+
+        serialized = json.dumps(payload)
+        for forbidden in ('SECRET_CHAT_BODY_MUST_NOT_APPEAR', 'spoofed', 'leading-space', '<script>', 'extra-injected-text', 'huge-ms', '99999', 'ctrl'):
+            self.assertNotIn(forbidden, serialized)
+        self.assertEqual([m['model'] for m in payload['models']], ['gemini-helium'])
+        self.assertEqual(payload['models'][0]['total'], 2)
+        self.assertEqual(payload['fallbacks'], [{'provider': 'mimo', 'count': 1}])
+
+    def test_model_route_ui_uses_safe_dom_and_abort_controller(self):
+        html = (PANEL_DIR / 'static' / 'index.html').read_text(encoding='utf-8')
+        js = (PANEL_DIR / 'static' / 'app.js').read_text(encoding='utf-8')
+        css = (PANEL_DIR / 'static' / 'style.css').read_text(encoding='utf-8')
+        for required_id in ('routes-heading', 'routes-status-pill', 'routes-summary', 'routes-tbody', 'routes-fallbacks-list', 'routes-circuits-list'):
+            self.assertIn(f'id="{required_id}"', html)
+        for required_fn in ('renderModelRoutes', 'loadModelRoutes', 'void loadModelRoutes(signal, seq)'):
+            self.assertIn(required_fn, js)
+        for forbidden_sink in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write'):
+            self.assertNotIn(forbidden_sink, js)
+        self.assertIn('aspect-ratio: 1 / 1', css)
+
+
 if __name__ == '__main__':
     unittest.main()

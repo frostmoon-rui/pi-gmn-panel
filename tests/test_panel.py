@@ -360,6 +360,88 @@ class PanelHTTPTests(AioHTTPTestCase):
                 self.assertEqual(authed.get('ssh_url'), 'https://ssh.example.org')
 
 
+class ModelRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
+    def test_parse_model_routes_buckets_quantiles_and_fallbacks(self):
+        lines = [
+            '[Model route] gemini-helium chat ok 200 1200 ms',
+            '[Model route] gemini-helium chat ok 200 1400 ms',
+            '[Model route] gemini-helium chat timeout TimeoutError 8005 ms',
+            '[Model route] gemini-helium chat error 429 310 ms',
+            '[Model route] gemini-helium chat error 503 450 ms',
+            '[Model route] gemini-helium chat error budget 0 ms',
+            '[Model route] gemini-helium chat error ValueError 90 ms',
+            '[Model route] mimo chat ok 200 2100.5 ms',
+            '[Model route] mimo chat ok 200 2500.5 ms',
+            '[Model route] mimo chat ok 200 2900.5 ms',
+            '[Model route] mimo chat ok 200 3100.5 ms',
+            '[Chat fallback] mimo after gemini timeout',
+            '[Chat fallback] paid-helium',
+            '[Chat fallback] mimo',
+            '[Model circuit] gemini-helium opened 180s',
+            '[Model circuit] gemini-helium half_open',
+            '[Model circuit] gemini-helium open',
+        ]
+        res = collectors.parse_model_routes('\n'.join(lines))
+        self.assertTrue(res['available'])
+        self.assertEqual(res['status'], 'degraded')
+        self.assertEqual(res['sample_lines'], len(lines))
+        by_model = {row['model']: row for row in res['models']}
+
+        gh = by_model['gemini-helium']
+        self.assertEqual(gh['total'], 7)
+        self.assertEqual(gh['ok'], 2)
+        self.assertEqual(gh['timeout'], 1)
+        self.assertEqual(gh['rate_limited'], 1)
+        self.assertEqual(gh['server_error'], 1)
+        self.assertEqual(gh['budget_exhausted'], 1)
+        self.assertEqual(gh['other_error'], 1)
+        self.assertEqual(gh['p50_ms'], 450)
+        self.assertEqual(gh['max_ms'], 8005)
+
+        mimo = by_model['mimo']
+        self.assertEqual(mimo['total'], 4)
+        self.assertEqual(mimo['ok'], 4)
+        self.assertEqual(mimo['p50_ms'], 2700.5)
+        self.assertEqual(mimo['max_ms'], 3100.5)
+
+        self.assertEqual(res['fallbacks'], [
+            {'provider': 'mimo', 'count': 2},
+            {'provider': 'paid-helium', 'count': 1},
+        ])
+        self.assertEqual(res['circuits'], [
+            {'model': 'gemini-helium', 'state': 'open', 'count': 2},
+            {'model': 'gemini-helium', 'state': 'half-open', 'count': 1},
+        ])
+        self.assertEqual(res['totals']['routes'], 11)
+        self.assertEqual(res['totals']['fallbacks'], 3)
+        self.assertEqual(res['totals']['circuits'], 3)
+
+    def test_empty_sample_and_unavailable_journal_are_distinct(self):
+        empty = collectors.parse_model_routes('-- Journal begins --\nStarted bot service\n')
+        self.assertTrue(empty['available'])
+        self.assertEqual(empty['status'], 'healthy')
+        self.assertEqual(empty['models'], [])
+        self.assertEqual(empty['sample_lines'], 1)
+
+        from unittest.mock import AsyncMock
+        with patch.object(collectors, '_run_cmd', new=AsyncMock(return_value=(1, '', 'journalctl failed'))):
+            import asyncio
+            unavail = asyncio.run(collectors.collect_model_routes())
+        self.assertFalse(unavail['available'])
+        self.assertEqual(unavail['status'], 'unavailable')
+        self.assertEqual(unavail['error'], 'journal_unavailable')
+
+    def test_large_sample_latency_median_accuracy(self):
+        samples = [float(i * 10) for i in range(1, 501)]
+        reversed_lines = [f'[Model route] fast-model chat ok 200 {int(ms)} ms' for ms in reversed(samples)]
+        res = collectors.parse_model_routes('\n'.join(reversed_lines))
+        self.assertEqual(res['status'], 'healthy')
+        row = res['models'][0]
+        self.assertEqual(row['total'], 500)
+        self.assertEqual(row['p50_ms'], 2505)
+        self.assertEqual(row['max_ms'], 5000)
+
+
 class RepositoryHygieneTests(unittest.TestCase):
     def test_architecture_svg_is_valid_xml(self):
         svg_path = PANEL_DIR / 'docs' / 'architecture.svg'

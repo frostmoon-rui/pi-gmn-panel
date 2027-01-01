@@ -892,8 +892,123 @@ async function loadActivity(signal) {
   }
 }
 
+function fmtLatency(ms) {
+  if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return '-';
+  return `${ms} ms`;
+}
+
+function renderModelRoutes(data) {
+  const pill = $('routes-status-pill');
+  const summary = $('routes-summary');
+  const tbody = $('routes-tbody');
+  const fbBox = $('routes-fallbacks-list');
+  const circBox = $('routes-circuits-list');
+  if (!pill || !summary || !tbody || !fbBox || !circBox) return;
+
+  tbody.textContent = '';
+  fbBox.textContent = '';
+  circBox.textContent = '';
+
+  const info = data && typeof data === 'object' ? data : { available: false, status: 'unavailable' };
+  const models = Array.isArray(info.models) ? info.models : [];
+  const fallbacks = Array.isArray(info.fallbacks) ? info.fallbacks : [];
+  const circuits = Array.isArray(info.circuits) ? info.circuits : [];
+  const totals = info.totals && typeof info.totals === 'object' ? info.totals : {};
+
+  if (!info.available || info.status === 'unavailable') {
+    pill.textContent = 'Unavailable';
+    pill.className = 'pill pill-bad';
+    summary.textContent = 'Journal unavailable (gmn-bot.service). Refresh to retry.';
+    tbody.appendChild(el('tr', {}, [el('td', { colspan: '10', className: 'muted', text: 'Journal unavailable' })]));
+    fbBox.appendChild(el('span', { className: 'muted', text: 'Unavailable' }));
+    circBox.appendChild(el('span', { className: 'muted', text: 'Unavailable' }));
+    return;
+  }
+
+  const totalRoutes = Number(totals.routes || 0);
+  const totalFallbacks = Number(totals.fallbacks || 0);
+  const totalCircuits = Number(totals.circuits || 0);
+  const sampleLines = Number(info.sample_lines || 0);
+
+  if (!totalRoutes && !totalFallbacks && !totalCircuits) {
+    pill.textContent = 'No events';
+    pill.className = 'pill pill-muted';
+    summary.textContent = `Sampled ${sampleLines} journal lines from gmn-bot.service · no model route events yet.`;
+    tbody.appendChild(el('tr', {}, [el('td', { colspan: '10', className: 'muted', text: 'No route events in current sample' })]));
+    fbBox.appendChild(el('span', { className: 'muted', text: 'None' }));
+    circBox.appendChild(el('span', { className: 'muted', text: 'None' }));
+    return;
+  }
+
+  const degraded = info.status === 'degraded';
+  pill.textContent = degraded ? 'Degraded' : 'Healthy';
+  pill.className = `pill ${degraded ? 'pill-warn' : 'pill-ok'}`;
+  summary.textContent = `Sampled ${sampleLines} lines · ${totalRoutes} routes (${Number(totals.ok || 0)} ok) · ${totalFallbacks} fallbacks · ${totalCircuits} circuit events`;
+
+  if (!models.length) {
+    tbody.appendChild(el('tr', {}, [el('td', { colspan: '10', className: 'muted', text: 'No per-model route rows in current sample' })]));
+  } else {
+    for (const row of models) {
+      tbody.appendChild(
+        el('tr', {}, [
+          el('td', { className: 'mono', text: String(row.model || '-') }),
+          el('td', { className: 'mono', text: String(row.total ?? 0) }),
+          el('td', { className: 'mono', text: String(row.ok ?? 0) }),
+          el('td', { className: 'mono', text: String(row.timeout ?? 0) }),
+          el('td', { className: 'mono', text: String(row.rate_limited ?? 0) }),
+          el('td', { className: 'mono', text: String(row.server_error ?? 0) }),
+          el('td', { className: 'mono', text: String(row.budget_exhausted ?? 0) }),
+          el('td', { className: 'mono', text: String(row.other_error ?? 0) }),
+          el('td', { className: 'mono', text: fmtLatency(row.p50_ms) }),
+          el('td', { className: 'mono', text: fmtLatency(row.max_ms) }),
+        ])
+      );
+    }
+  }
+
+  if (!fallbacks.length) {
+    fbBox.appendChild(el('span', { className: 'muted', text: 'No fallbacks recorded' }));
+  } else {
+    for (const fb of fallbacks) {
+      fbBox.appendChild(
+        el('div', { className: 'diag-chip' }, [
+          el('span', { className: 'mono', text: String(fb.provider || '-') }),
+          el('strong', { className: 'mono', text: String(fb.count ?? 0) }),
+        ])
+      );
+    }
+  }
+
+  if (!circuits.length) {
+    circBox.appendChild(el('span', { className: 'muted', text: 'No circuit events recorded' }));
+  } else {
+    for (const circ of circuits) {
+      circBox.appendChild(
+        el('div', { className: 'diag-chip' }, [
+          el('span', { className: 'mono', text: `${String(circ.model || '-')} · ${String(circ.state || '-')}` }),
+          el('strong', { className: 'mono', text: String(circ.count ?? 0) }),
+        ])
+      );
+    }
+  }
+}
+
+async function loadModelRoutes(signal, seq = state.tabRequestSeq) {
+  try {
+    const data = await apiFetch('/api/model-routes', { signal });
+    if (!isCurrentTabRequest(seq, 'autonomy')) return;
+    renderModelRoutes(data);
+  } catch (err) {
+    if (isAbortError(err)) return;
+    if (isCurrentTabRequest(seq, 'autonomy')) {
+      renderModelRoutes({ available: false, status: 'unavailable' });
+    }
+  }
+}
+
 async function loadAutonomy(signal, seq = state.tabRequestSeq) {
   void loadActivity(signal);
+  void loadModelRoutes(signal, seq);
   const data = await apiFetch('/api/autonomy', { signal });
   if (!isCurrentTabRequest(seq, 'autonomy')) return;
   renderAutonomy(data);

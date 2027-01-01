@@ -211,23 +211,25 @@ def create_app(
 
     @web.middleware
     async def security_middleware(request: web.Request, handler):
+        resp: web.StreamResponse | None = None
         if request.path.startswith('/api/') and request.path not in {'/api/auth/status', '/api/auth/login', '/api/auth/logout'}:
             authed, csrf_token, is_bearer = _auth_context(request)
             if not authed:
-                return web.json_response(
+                resp = web.json_response(
                     {'error': 'unauthorized', 'message': 'Please sign in to the management panel first'},
                     status=401,
                 )
-            if request.method not in {'GET', 'HEAD', 'OPTIONS'} and not is_bearer:
+            elif request.method not in {'GET', 'HEAD', 'OPTIONS'} and not is_bearer:
                 header_csrf = request.headers.get('X-CSRF-Token', '')
                 if (not csrf_token or not header_csrf.isascii()
                         or len(request.headers.getall('X-CSRF-Token', [])) != 1
                         or not hmac.compare_digest(header_csrf, csrf_token)):
-                    return web.json_response(
+                    resp = web.json_response(
                         {'error': 'csrf_invalid', 'message': 'CSRF token validation failed; reload the page and try again'},
                         status=403,
                     )
-        resp = await handler(request)
+        if resp is None:
+            resp = await handler(request)
         resp.headers['X-Content-Type-Options'] = 'nosniff'
         resp.headers['X-Frame-Options'] = 'DENY'
         resp.headers['Referrer-Policy'] = 'no-referrer'
@@ -390,6 +392,10 @@ def create_app(
         data = await asyncio.to_thread(collectors.collect_autonomy_diagnostics, resolved_bot_dir)
         return web.json_response(data)
 
+    async def api_model_routes(request: web.Request) -> web.Response:
+        data = await collectors.collect_model_routes(lines=600)
+        return web.json_response(data)
+
     async def api_config(request: web.Request) -> web.Response:
         data = await asyncio.to_thread(collectors.collect_config_summary, resolved_bot_dir)
         return web.json_response(data)
@@ -547,6 +553,7 @@ def create_app(
     app.router.add_get('/api/overview', api_overview)
     app.router.add_get('/api/autonomy', api_autonomy)
     app.router.add_get('/api/autonomy/diagnostics', api_autonomy_diagnostics)
+    app.router.add_get('/api/model-routes', api_model_routes)
     app.router.add_get('/api/config', api_config)
     app.router.add_get('/api/activity', api_activity)
     app.router.add_get('/api/logs', api_logs)
