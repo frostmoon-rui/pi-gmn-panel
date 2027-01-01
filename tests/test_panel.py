@@ -380,11 +380,18 @@ class ModelRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
             '[Model circuit] gemini-helium opened 180s',
             '[Model circuit] gemini-helium half_open',
             '[Model circuit] gemini-helium open',
+            '[Model circuit] scope=gemini-helium/chat state=open seconds=120',
+            '[Model circuit] scope=free state=half-open',
+            '[Model circuit] scope=free state=recovered',
         ]
         res = collectors.parse_model_routes('\n'.join(lines))
         self.assertTrue(res['available'])
         self.assertEqual(res['status'], 'degraded')
         self.assertEqual(res['sample_lines'], len(lines))
+        circuit_map = {(c['model'], c['state']): c['count'] for c in res['circuits']}
+        self.assertEqual(circuit_map[('gemini-helium/chat', 'open')], 1)
+        self.assertEqual(circuit_map[('free', 'half-open')], 1)
+        self.assertEqual(circuit_map[('free', 'recovered')], 1)
         by_model = {row['model']: row for row in res['models']}
 
         gh = by_model['gemini-helium']
@@ -410,11 +417,14 @@ class ModelRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(res['circuits'], [
             {'model': 'gemini-helium', 'state': 'open', 'count': 2},
+            {'model': 'free', 'state': 'half-open', 'count': 1},
+            {'model': 'free', 'state': 'recovered', 'count': 1},
             {'model': 'gemini-helium', 'state': 'half-open', 'count': 1},
+            {'model': 'gemini-helium/chat', 'state': 'open', 'count': 1},
         ])
         self.assertEqual(res['totals']['routes'], 11)
         self.assertEqual(res['totals']['fallbacks'], 3)
-        self.assertEqual(res['totals']['circuits'], 3)
+        self.assertEqual(res['totals']['circuits'], 6)
 
     def test_empty_sample_and_unavailable_journal_are_distinct(self):
         empty = collectors.parse_model_routes('-- Journal begins --\nStarted bot service\n')

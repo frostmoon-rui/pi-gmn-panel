@@ -86,8 +86,10 @@ CHAT_FALLBACK_LINE_RE = re.compile(
 )
 MODEL_CIRCUIT_LINE_RE = re.compile(
     r'^\[Model circuit\]\s+'
-    r'(?P<model>[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63})\s+'
-    r'(?P<state>open|opened|closed|half-open|half_open|cooldown|tripped|recovered)'
+    r'(?:scope=(?P<kv_model>[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63})\s+'
+    r'state=(?P<kv_state>open|opened|closed|half-open|half_open|cooldown|tripped|recovered)'
+    r'|(?P<model>[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63})\s+'
+    r'(?P<state>open|opened|closed|half-open|half_open|cooldown|tripped|recovered))'
     r'(?:\s+[^<>]{0,120})?$',
     re.IGNORECASE,
 )
@@ -993,7 +995,7 @@ def _classify_route_outcome(status: str, code: str) -> str:
         return 'budget_exhausted'
     if cd == '429' or st == '429' or 'rate' in st:
         return 'rate_limited'
-    if re.fullmatch(r'5\d\d', cd) or st in ('5xx', 'server_error'):
+    if re.fullmatch(r'5\d\d', cd) or st in ('5xx', 'server_error', 'servererror'):
         return 'server_error'
     if 'timeout' in st or 'timeout' in cd or cd == '408':
         return 'timeout'
@@ -1064,8 +1066,8 @@ def parse_model_routes(output: str) -> dict[str, Any]:
 
         cm = MODEL_CIRCUIT_LINE_RE.fullmatch(line)
         if cm:
-            model = cm.group('model')
-            raw_state = cm.group('state').lower()
+            model = cm.group('kv_model') or cm.group('model')
+            raw_state = (cm.group('kv_state') or cm.group('state')).lower()
             norm_state = {
                 'opened': 'open',
                 'half_open': 'half-open',
