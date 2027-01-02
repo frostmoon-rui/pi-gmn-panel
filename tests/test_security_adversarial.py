@@ -536,11 +536,19 @@ class FilesystemCollectorAndFrontendXSSAdversarialTests(unittest.IsolatedAsyncio
                 CREATE TABLE social_reviews(id INTEGER PRIMARY KEY, at REAL);
                 CREATE TABLE social_memories_v3(id INTEGER PRIMARY KEY, text TEXT, updated REAL);
                 CREATE TABLE autonomy_desire_proposals(id INTEGER PRIMARY KEY, status TEXT, created_at REAL);
-                CREATE TABLE autonomy_telemetry_daily(day TEXT, metric TEXT, count INTEGER);
+                CREATE TABLE autonomy_telemetry_daily(day TEXT, metric TEXT, detail TEXT, count INTEGER);
                 INSERT INTO social_memories_v3 VALUES (1, 'TOP_SECRET_CHAT_TRANSCRIPT', 1798000000.0);
                 INSERT INTO autonomy_desire_proposals VALUES (1, '<script>evil</script>', 1798000000.0);
-                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', '''; DROP TABLE social_reviews; --', 99);
-                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', 7);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', '''; DROP TABLE social_reviews; --', 'bad', 99);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', 'topic', 7);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', '<script>alert(1)</script>', 5);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', 'a'' OR 1=1 --', 4);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', 'x', 1);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', 'has space', 2);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', ' leading', 2);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', 'ctrl\x07char', 3);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', 'overlong_detail_0123456789012345678901234567890123456789', 8);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2026-12-31', 'safe_gate_reason', '', 6);
                 """
             )
             con.commit()
@@ -550,8 +558,15 @@ class FilesystemCollectorAndFrontendXSSAdversarialTests(unittest.IsolatedAsyncio
             self.assertNotIn('TOP_SECRET_CHAT_TRANSCRIPT', serialized)
             self.assertNotIn('DROP TABLE', serialized)
             self.assertNotIn('<script>', serialized)
+            self.assertNotIn('OR 1=1', serialized)
+            self.assertNotIn('has space', serialized)
+            self.assertNotIn(' leading', serialized)
+            self.assertNotIn('ctrl', serialized)
+            self.assertNotIn('overlong_detail_', serialized)
             self.assertEqual(res['proposal_statuses'], {'other': 1})
             self.assertEqual([m['metric'] for m in res['gating_counts']], ['safe_gate_reason'])
+            self.assertEqual([d['detail'] for d in res['detail_counts']], ['topic', 'x'])
+            self.assertEqual([d['detail'] for d in res['gating_counts'][0]['details']], ['topic', 'x'])
 
 
 class ModelRouteAdversarialTests(AioHTTPTestCase):
@@ -617,8 +632,10 @@ class ModelRouteAdversarialTests(AioHTTPTestCase):
         for required_fn in (
             'renderModelRoutes', 'loadModelRoutes', 'void loadModelRoutes(signal, seq)',
             'renderUsageAlertBar', 'routesAbortController', '/api/qq/watchdog/unlock',
+            'detail_counts', 'transport_error',
         ):
             self.assertIn(required_fn, js)
+        self.assertIn('<th>Transport</th>', html)
         for forbidden_sink in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write'):
             self.assertNotIn(forbidden_sink, js)
         self.assertIn('aspect-ratio: 1 / 1', css)

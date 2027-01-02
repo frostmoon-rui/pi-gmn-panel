@@ -66,8 +66,22 @@ REDACT_PATTERNS = (
 
 SAFE_GROUP_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 SAFE_METRIC_RE = re.compile(r'^[A-Za-z0-9_.:/-]{1,64}$')
+SAFE_DETAIL_RE = re.compile(r'^[A-Za-z0-9_:-]{1,48}$')
 SAFE_STATUS_RE = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
 SAFE_DAY_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+TRANSPORT_ERROR_MARKERS = (
+    'disconnect',
+    'connection',
+    'remoteprotocol',
+    'clientconnector',
+    'clientoserror',
+    'readerror',
+    'connecterror',
+    'brokenpipe',
+    'protocolerror',
+    'reset',
+)
 
 MAX_ROUTE_LOG_LINE_LEN = 512
 MAX_ROUTE_LATENCY_MS = 600_000.0
@@ -586,6 +600,7 @@ def collect_autonomy_diagnostics(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
     }
     proposal_statuses: dict[str, int] = {}
     gating_counts: list[dict[str, Any]] = []
+    detail_counts: list[dict[str, Any]] = []
     recent_days: list[dict[str, Any]] = []
     db_available = False
 
@@ -629,6 +644,36 @@ def collect_autonomy_diagnostics(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
                         val_col = next((c for c in ('count', 'total', 'hits', 'value', 'n') if c in col_names), None)
                         if key_col and val_col:
                             day_expr = f'MAX("{day_col}")' if day_col else 'NULL'
+                            details_by_metric: dict[str, list[dict[str, Any]]] = {}
+                            if 'detail' in col_names:
+                                for drow in conn.execute(
+                                    f'SELECT "{key_col}" AS k, "detail" AS d, SUM(CAST("{val_col}" AS INTEGER)) AS total, '
+                                    f'{day_expr} AS last_day FROM "autonomy_telemetry_daily" '
+                                    f'GROUP BY "{key_col}", "detail" ORDER BY total DESC LIMIT 200'
+                                ):
+                                    raw_metric = str(drow['k'] or '').strip()
+                                    raw_detail = drow['d']
+                                    if not SAFE_METRIC_RE.fullmatch(raw_metric):
+                                        continue
+                                    if not isinstance(raw_detail, str) or not SAFE_DETAIL_RE.fullmatch(raw_detail):
+                                        continue
+                                    total_val = int(drow['total'] or 0)
+                                    last_day = _fmt_diag_ts(drow['last_day'])
+                                    detail_counts.append({
+                                        'metric': raw_metric,
+                                        'detail': raw_detail,
+                                        'total': total_val,
+                                        'latest_day': last_day,
+                                    })
+                                    details_by_metric.setdefault(raw_metric, []).append({
+                                        'detail': raw_detail,
+                                        'total': total_val,
+                                        'latest_day': last_day,
+                                    })
+                                detail_counts.sort(key=lambda item: (-item['total'], item['metric'], item['detail']))
+                                detail_counts = detail_counts[:40]
+                                for items in details_by_metric.values():
+                                    items.sort(key=lambda item: (-item['total'], item['detail']))
                             for trow in conn.execute(
                                 f'SELECT "{key_col}" AS k, SUM(CAST("{val_col}" AS INTEGER)) AS total, '
                                 f'{day_expr} AS last_day FROM "autonomy_telemetry_daily" '
@@ -638,11 +683,14 @@ def collect_autonomy_diagnostics(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
                                 if not SAFE_METRIC_RE.fullmatch(raw_metric):
                                     continue
                                 total_val = int(trow['total'] or 0)
-                                gating_counts.append({
+                                entry: dict[str, Any] = {
                                     'metric': raw_metric,
                                     'total': total_val,
                                     'latest_day': _fmt_diag_ts(trow['last_day']),
-                                })
+                                }
+                                if raw_metric in details_by_metric:
+                                    entry['details'] = details_by_metric[raw_metric][:12]
+                                gating_counts.append(entry)
                             if day_col:
                                 for drow in conn.execute(
                                     f'SELECT "{day_col}" AS d, SUM(CAST("{val_col}" AS INTEGER)) AS total '
@@ -702,6 +750,7 @@ def collect_autonomy_diagnostics(bot_dir: Path = BOT_DIR) -> dict[str, Any]:
         'tables': tables,
         'proposal_statuses': proposal_statuses,
         'gating_counts': gating_counts,
+        'detail_counts': detail_counts,
         'recent_days': recent_days,
         'summary_hint': summary_hint,
     }
@@ -1000,6 +1049,9 @@ def _classify_route_outcome(status: str, code: str) -> str:
         return 'server_error'
     if 'timeout' in st or 'timeout' in cd or cd == '408':
         return 'timeout'
+    combined = f'{st} {cd}'
+    if any(marker in combined for marker in TRANSPORT_ERROR_MARKERS):
+        return 'transport_error'
     return 'other_error'
 
 
@@ -1051,6 +1103,7 @@ def parse_model_routes(output: str) -> dict[str, Any]:
                     'rate_limited': 0,
                     'server_error': 0,
                     'budget_exhausted': 0,
+                    'transport_error': 0,
                     'other_error': 0,
                 },
             )
@@ -1084,6 +1137,7 @@ def parse_model_routes(output: str) -> dict[str, Any]:
         'rate_limited': 0,
         'server_error': 0,
         'budget_exhausted': 0,
+        'transport_error': 0,
         'other_error': 0,
         'fallbacks': sum(fallback_counts.values()),
         'circuits': sum(circuit_counts.values()),
@@ -1093,7 +1147,7 @@ def parse_model_routes(output: str) -> dict[str, Any]:
         row = dict(stats, p50_ms=_median_ms(ms_list), max_ms=_max_ms(ms_list))
         models.append(row)
         totals['routes'] += stats['total']
-        for k in ('ok', 'timeout', 'rate_limited', 'server_error', 'budget_exhausted', 'other_error'):
+        for k in ('ok', 'timeout', 'rate_limited', 'server_error', 'budget_exhausted', 'transport_error', 'other_error'):
             totals[k] += stats[k]
     models.sort(key=lambda item: (-item['total'], item['model']))
 
@@ -1111,6 +1165,7 @@ def parse_model_routes(output: str) -> dict[str, Any]:
         + totals['rate_limited']
         + totals['server_error']
         + totals['budget_exhausted']
+        + totals['transport_error']
         + totals['other_error']
     )
     has_open_circuit = any(c['state'] in ('open', 'tripped', 'cooldown') for c in circuits)
@@ -1175,6 +1230,7 @@ async def collect_model_routes(lines: int = 600) -> dict[str, Any]:
                 'rate_limited': 0,
                 'server_error': 0,
                 'budget_exhausted': 0,
+                'transport_error': 0,
                 'other_error': 0,
                 'fallbacks': 0,
                 'circuits': 0,

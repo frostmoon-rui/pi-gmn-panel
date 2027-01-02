@@ -153,6 +153,8 @@ class RedactionAndCollectorTests(unittest.TestCase):
             metrics = {row['metric']: row['total'] for row in diag['gating_counts']}
             self.assertEqual(metrics['quiet_hours_skip'], 8)
             self.assertEqual(metrics['chime_allow'], 2)
+            self.assertEqual(diag['detail_counts'], [])
+            self.assertTrue(all('details' not in row for row in diag['gating_counts']))
             serialized = json.dumps(diag)
             for secret_text in ('PRIVATE_REVIEW_BODY', 'PRIVATE_MEMORY_FACT', 'PRIVATE_PROPOSAL_NOTE', '10001', '20002'):
                 self.assertNotIn(secret_text, serialized)
@@ -180,6 +182,41 @@ class RedactionAndCollectorTests(unittest.TestCase):
             metrics = {row['metric']: row['total'] for row in diag['gating_counts']}
             self.assertEqual(metrics, {'quiet_blocked': 9, 'chime_allowed': 4})
             self.assertNotIn('PRIVATE_WIDE_TEXT', json.dumps(diag))
+
+        # New schema with detail column preserves gating_counts and adds detail_counts
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            con = sqlite3.connect(root / 'autonomy.local.sqlite3')
+            con.executescript(
+                '''
+                CREATE TABLE social_reviews(id INTEGER PRIMARY KEY, at REAL);
+                CREATE TABLE social_memories_v3(id INTEGER PRIMARY KEY, updated REAL);
+                CREATE TABLE autonomy_desire_proposals(id INTEGER PRIMARY KEY, status TEXT, created_at REAL);
+                CREATE TABLE autonomy_telemetry_daily(day TEXT, metric TEXT, detail TEXT, count INTEGER);
+                INSERT INTO social_reviews VALUES (1, 1798000000.0);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2027-01-01', 'review_skipped', 'single_turn_casual', 6);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2027-01-02', 'memory_filtered', 'topic', 1);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2027-01-02', 'memory_filtered', '', 2);
+                INSERT INTO autonomy_telemetry_daily VALUES ('2027-01-02', 'memory_filtered', NULL, 1);
+                '''
+            )
+            con.commit()
+            con.close()
+            diag = collectors.collect_autonomy_diagnostics(root)
+            self.assertEqual(diag['status'], 'ok')
+            by_metric = {row['metric']: row for row in diag['gating_counts']}
+            self.assertEqual(by_metric['review_skipped']['total'], 6)
+            self.assertEqual(by_metric['review_skipped']['details'], [
+                {'detail': 'single_turn_casual', 'total': 6, 'latest_day': '2027-01-01'},
+            ])
+            self.assertEqual(by_metric['memory_filtered']['total'], 4)
+            self.assertEqual(by_metric['memory_filtered']['details'], [
+                {'detail': 'topic', 'total': 1, 'latest_day': '2027-01-02'},
+            ])
+            self.assertEqual(diag['detail_counts'], [
+                {'metric': 'review_skipped', 'detail': 'single_turn_casual', 'total': 6, 'latest_day': '2027-01-01'},
+                {'metric': 'memory_filtered', 'detail': 'topic', 'total': 1, 'latest_day': '2027-01-02'},
+            ])
 
     def test_parse_nameservers_and_xiaoai_log_unit(self):
         sample = '# generated\nnameserver 192.0.2.1\nnameserver 1.1.1.1\n'
@@ -369,6 +406,7 @@ class ModelRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
             '[Model route] gemini-helium chat error 429 310 ms',
             '[Model route] gemini-helium chat error 503 450 ms',
             '[Model route] gemini-helium chat error budget 0 ms',
+            '[Model route] gemini-helium chat error ServerDisconnectedError 420 ms',
             '[Model route] gemini-helium chat error ValueError 90 ms',
             '[Model route] mimo chat ok 200 2100.5 ms',
             '[Model route] mimo chat ok 200 2500.5 ms',
@@ -395,14 +433,15 @@ class ModelRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
         by_model = {row['model']: row for row in res['models']}
 
         gh = by_model['gemini-helium']
-        self.assertEqual(gh['total'], 7)
+        self.assertEqual(gh['total'], 8)
         self.assertEqual(gh['ok'], 2)
         self.assertEqual(gh['timeout'], 1)
         self.assertEqual(gh['rate_limited'], 1)
         self.assertEqual(gh['server_error'], 1)
         self.assertEqual(gh['budget_exhausted'], 1)
+        self.assertEqual(gh['transport_error'], 1)
         self.assertEqual(gh['other_error'], 1)
-        self.assertEqual(gh['p50_ms'], 450)
+        self.assertEqual(gh['p50_ms'], 435)
         self.assertEqual(gh['max_ms'], 8005)
 
         mimo = by_model['mimo']
@@ -422,9 +461,43 @@ class ModelRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
             {'model': 'gemini-helium', 'state': 'half-open', 'count': 1},
             {'model': 'gemini-helium/chat', 'state': 'open', 'count': 1},
         ])
-        self.assertEqual(res['totals']['routes'], 11)
+        self.assertEqual(res['totals']['routes'], 12)
+        self.assertEqual(res['totals']['transport_error'], 1)
         self.assertEqual(res['totals']['fallbacks'], 3)
         self.assertEqual(res['totals']['circuits'], 6)
+
+    def test_transport_error_classification_and_degraded_status(self):
+        codes = (
+            'ServerDisconnectedError',
+            'ConnectionResetError',
+            'RemoteProtocolError',
+            'ClientConnectorError',
+            'ClientOSError',
+            'ReadError',
+            'ConnectError',
+            'BrokenPipeError',
+            'ProtocolError',
+        )
+        lines = [f'[Model route] free-model chat error {code} 150 ms' for code in codes]
+        res = collectors.parse_model_routes('\n'.join(lines))
+        self.assertEqual(res['status'], 'degraded')
+        row = res['models'][0]
+        self.assertEqual(row['transport_error'], len(codes))
+        self.assertEqual(row['other_error'], 0)
+        self.assertEqual(row['timeout'], 0)
+        self.assertEqual(res['totals']['transport_error'], len(codes))
+
+        # Single transport error out of 2 calls (50% >= 15%) also marks degraded
+        pair = '\n'.join([
+            '[Model route] free-model chat ok 200 100 ms',
+            '[Model route] free-model chat error ServerDisconnectedError 200 ms',
+        ])
+        pair_res = collectors.parse_model_routes(pair)
+        self.assertEqual(pair_res['status'], 'degraded')
+        self.assertEqual(pair_res['totals']['transport_error'], 1)
+
+        # Timeout still takes precedence over transport markers
+        self.assertEqual(collectors._classify_route_outcome('timeout', 'ConnectTimeout'), 'timeout')
 
     def test_empty_sample_and_unavailable_journal_are_distinct(self):
         empty = collectors.parse_model_routes('-- Journal begins --\nStarted bot service\n')

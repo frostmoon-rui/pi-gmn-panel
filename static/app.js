@@ -658,13 +658,36 @@ function renderAutonomyDiagnostics(diag) {
       })
     );
   } else {
+    const fallbackDetails = new Map();
+    if (Array.isArray(info.detail_counts)) {
+      for (const item of info.detail_counts) {
+        if (!item || !item.metric || !item.detail) continue;
+        const metricKey = String(item.metric);
+        if (!fallbackDetails.has(metricKey)) fallbackDetails.set(metricKey, []);
+        fallbackDetails.get(metricKey).push(item);
+      }
+    }
     for (const row of gating) {
-      gatingBox.appendChild(
-        el('div', { className: 'diag-chip' }, [
-          el('span', { className: 'mono', text: String(row.metric) }),
+      const metricKey = String(row.metric);
+      const details = Array.isArray(row.details) && row.details.length
+        ? row.details
+        : (fallbackDetails.get(metricKey) || []);
+      const chipChildren = [
+        el('div', { className: 'diag-chip-main' }, [
+          el('span', { className: 'mono', text: metricKey }),
           el('strong', { className: 'mono', text: String(row.total) }),
           row.latest_day ? el('span', { className: 'muted mono', text: String(row.latest_day) }) : null,
-        ])
+        ]),
+      ];
+      if (details.length) {
+        chipChildren.push(
+          el('div', { className: 'diag-detail-list' }, details.map((d) =>
+            el('span', { className: 'diag-detail-tag mono', text: `${String(d.detail)}: ${String(d.total)}` })
+          ))
+        );
+      }
+      gatingBox.appendChild(
+        el('div', { className: details.length ? 'diag-chip diag-chip-stack' : 'diag-chip' }, chipChildren)
       );
     }
   }
@@ -984,7 +1007,7 @@ function renderModelRoutes(data) {
     pill.textContent = 'Unavailable';
     pill.className = 'pill pill-bad';
     summary.textContent = 'Journal unavailable (gmn-bot.service). Refresh to retry.';
-    tbody.appendChild(el('tr', {}, [el('td', { colspan: '10', className: 'muted', text: 'Journal unavailable' })]));
+    tbody.appendChild(el('tr', {}, [el('td', { colspan: '11', className: 'muted', text: 'Journal unavailable' })]));
     fbBox.appendChild(el('span', { className: 'muted', text: 'Unavailable' }));
     circBox.appendChild(el('span', { className: 'muted', text: 'Unavailable' }));
     return;
@@ -993,13 +1016,14 @@ function renderModelRoutes(data) {
   const totalRoutes = Number(totals.routes || 0);
   const totalFallbacks = Number(totals.fallbacks || 0);
   const totalCircuits = Number(totals.circuits || 0);
+  const totalTransport = Number(totals.transport_error || 0);
   const sampleLines = Number(info.sample_lines || 0);
 
   if (!totalRoutes && !totalFallbacks && !totalCircuits) {
     pill.textContent = 'No events';
     pill.className = 'pill pill-muted';
     summary.textContent = `Sampled ${sampleLines} journal lines from gmn-bot.service · no model route events yet.`;
-    tbody.appendChild(el('tr', {}, [el('td', { colspan: '10', className: 'muted', text: 'No route events in current sample' })]));
+    tbody.appendChild(el('tr', {}, [el('td', { colspan: '11', className: 'muted', text: 'No route events in current sample' })]));
     fbBox.appendChild(el('span', { className: 'muted', text: 'None' }));
     circBox.appendChild(el('span', { className: 'muted', text: 'None' }));
     return;
@@ -1008,12 +1032,13 @@ function renderModelRoutes(data) {
   const degraded = info.status === 'degraded';
   pill.textContent = degraded ? 'Degraded' : 'Healthy';
   pill.className = `pill ${degraded ? 'pill-warn' : 'pill-ok'}`;
-  summary.textContent = `Sampled ${sampleLines} lines · ${totalRoutes} routes (${Number(totals.ok || 0)} ok) · ${totalFallbacks} fallbacks · ${totalCircuits} circuit events`;
+  summary.textContent = `Sampled ${sampleLines} lines · ${totalRoutes} routes (${Number(totals.ok || 0)} ok) · ${totalTransport} transport · ${totalFallbacks} fallbacks · ${totalCircuits} circuit events`;
 
   if (!models.length) {
-    tbody.appendChild(el('tr', {}, [el('td', { colspan: '10', className: 'muted', text: 'No per-model route rows in current sample' })]));
+    tbody.appendChild(el('tr', {}, [el('td', { colspan: '11', className: 'muted', text: 'No per-model route rows in current sample' })]));
   } else {
     for (const row of models) {
+      const transportCount = Number(row.transport_error ?? 0);
       tbody.appendChild(
         el('tr', {}, [
           el('td', { className: 'mono', text: String(row.model || '-') }),
@@ -1023,6 +1048,11 @@ function renderModelRoutes(data) {
           el('td', { className: 'mono', text: String(row.rate_limited ?? 0) }),
           el('td', { className: 'mono', text: String(row.server_error ?? 0) }),
           el('td', { className: 'mono', text: String(row.budget_exhausted ?? 0) }),
+          el('td', {}, [
+            transportCount > 0
+              ? el('span', { className: 'pill pill-warn mono', text: String(transportCount) })
+              : el('span', { className: 'mono', text: '0' }),
+          ]),
           el('td', { className: 'mono', text: String(row.other_error ?? 0) }),
           el('td', { className: 'mono', text: fmtLatency(row.p50_ms) }),
           el('td', { className: 'mono', text: fmtLatency(row.max_ms) }),
