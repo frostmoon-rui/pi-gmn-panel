@@ -81,6 +81,7 @@ TRANSPORT_ERROR_MARKERS = (
     'brokenpipe',
     'protocolerror',
     'reset',
+    'urlerror',
 )
 
 MAX_ROUTE_LOG_LINE_LEN = 512

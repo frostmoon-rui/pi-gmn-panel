@@ -477,6 +477,7 @@ class ModelRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
             'ConnectError',
             'BrokenPipeError',
             'ProtocolError',
+            'URLError',
         )
         lines = [f'[Model route] free-model chat error {code} 150 ms' for code in codes]
         res = collectors.parse_model_routes('\n'.join(lines))
