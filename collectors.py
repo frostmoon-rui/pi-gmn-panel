@@ -97,10 +97,11 @@ VOICE_BRIDGE_LINE_RE = re.compile(
     r'reason=(?P<reason>[A-Za-z0-9_-]{1,32})\s+'
     r'cooldown=(?P<cooldown>\d{1,4})$'
 )
+_VOICE_LEGACY_PREFIX = r'^(?:\[\d{2}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+(?:WARNING|INFO|ERROR)\s+|\[[A-Za-z0-9_-]{1,32}\]\s+)?'
 VOICE_LEGACY_PATTERNS = (
-    (re.compile(r'^(?:\[[A-Za-z0-9_-]{1,32}\]\s+)?Mi Cloud returned a non-JSON payload\b'), 'cloud', 'non_json'),
-    (re.compile(r'^(?:\[[A-Za-z0-9_-]{1,32}\]\s+)?Mi Cloud login refresh failed\b'), 'cloud', 'login_refresh_failed'),
-    (re.compile(r'^(?:\[[A-Za-z0-9_-]{1,32}\]\s+)?Mi Cloud connection restored\b'), 'cloud', 'recovered'),
+    (re.compile(_VOICE_LEGACY_PREFIX + r'Mi Cloud returned a non-JSON\b'), 'cloud', 'non_json'),
+    (re.compile(_VOICE_LEGACY_PREFIX + r'Mi Cloud login refresh failed\b'), 'cloud', 'login_refresh_failed'),
+    (re.compile(_VOICE_LEGACY_PREFIX + r'Mi Cloud connection restored\b'), 'cloud', 'recovered'),
 )
 VOICE_HEALTHY_REASONS = frozenset({'ok', 'recovered', 'restored', 'ready', 'started'})
 MODEL_ROUTE_LINE_RE = re.compile(

@@ -554,6 +554,16 @@ class VoiceBridgeTelemetryTests(unittest.TestCase):
         self.assertEqual(unavail['window_lines'], 300)
         self.assertEqual(unavail['total_events'], 0)
 
+        rich_log = '\n'.join([
+            '[01/02/27 12:20:56] WARNING  Mi Cloud returned a non-JSON        run_fast.py:206',
+            '                             payload; preparing login refresh',
+            '[01/02/27 12:21:10] INFO     Mi Cloud connection restored (after 2 consecutive failures)',
+        ])
+        rich_parsed = collectors.parse_voice_bridge(rich_log)
+        self.assertEqual(rich_parsed['total_events'], 2)
+        self.assertEqual(rich_parsed['status'], 'healthy')
+        self.assertEqual(rich_parsed['last_event'], {'stage': 'cloud', 'reason': 'recovered', 'cooldown_s': 0})
+
     def test_empty_sample_and_unavailable_journal_are_distinct(self):
         empty = collectors.parse_model_routes('-- Journal begins --\nStarted bot service\n')
         self.assertTrue(empty['available'])
