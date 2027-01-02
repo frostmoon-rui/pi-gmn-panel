@@ -500,6 +500,60 @@ class ModelRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
         # Timeout still takes precedence over transport markers
         self.assertEqual(collectors._classify_route_outcome('timeout', 'ConnectTimeout'), 'timeout')
 
+
+class VoiceBridgeTelemetryTests(unittest.TestCase):
+    def test_parse_voice_bridge_structured_and_legacy_lines(self):
+        lines = [
+            '[voice] stage=cloud reason=non_json cooldown=5',
+            '[voice] stage=model reason=timeout cooldown=15',
+            '[voice] stage=model reason=rate_limited cooldown=30',
+            '[voice] stage=model reason=timeout cooldown=45',
+            '[FastMiGPT] Mi Cloud returned a non-JSON payload, refreshing session',
+            'Mi Cloud login refresh failed: transient network error',
+        ]
+        res = collectors.parse_voice_bridge('\n'.join(lines))
+        self.assertTrue(res['available'])
+        self.assertEqual(res['status'], 'degraded')
+        self.assertEqual(res['sample_lines'], len(lines))
+        self.assertEqual(res['total_events'], 6)
+        self.assertEqual(res['by_stage'], {'cloud': 3, 'model': 3})
+        self.assertEqual(res['max_cooldown_s'], 45)
+        self.assertEqual(res['last_event'], {'stage': 'cloud', 'reason': 'login_refresh_failed', 'cooldown_s': 0})
+        by_key = {(r['stage'], r['reason']): (r['count'], r['max_cooldown_s']) for r in res['by_reason']}
+        self.assertEqual(by_key[('cloud', 'non_json')], (2, 5))
+        self.assertEqual(by_key[('model', 'timeout')], (2, 45))
+        self.assertEqual(by_key[('model', 'rate_limited')], (1, 30))
+        self.assertEqual(by_key[('cloud', 'login_refresh_failed')], (1, 0))
+
+        # Recovery marker returns status to healthy while keeping aggregate counts
+        recovered = collectors.parse_voice_bridge('\n'.join(lines + ['Mi Cloud connection restored']))
+        self.assertEqual(recovered['status'], 'healthy')
+        self.assertEqual(recovered['total_events'], 7)
+        self.assertEqual(recovered['last_event'], {'stage': 'cloud', 'reason': 'recovered', 'cooldown_s': 0})
+
+    def test_voice_bridge_empty_unavailable_and_line_clamping(self):
+        empty = collectors.parse_voice_bridge('-- Journal begins --\nStarted xiaoai-gemini.service\n')
+        self.assertTrue(empty['available'])
+        self.assertEqual(empty['status'], 'healthy')
+        self.assertEqual(empty['total_events'], 0)
+        self.assertIsNone(empty['last_event'])
+
+        self.assertEqual(collectors.clamp_voice_bridge_lines(None), 400)
+        self.assertEqual(collectors.clamp_voice_bridge_lines(''), 400)
+        self.assertEqual(collectors.clamp_voice_bridge_lines('bad'), 400)
+        self.assertEqual(collectors.clamp_voice_bridge_lines('50'), 200)
+        self.assertEqual(collectors.clamp_voice_bridge_lines('350'), 350)
+        self.assertEqual(collectors.clamp_voice_bridge_lines('9999'), 600)
+
+        from unittest.mock import AsyncMock
+        import asyncio
+        with patch.object(collectors, '_run_cmd', new=AsyncMock(return_value=(1, '', 'journalctl failed'))):
+            unavail = asyncio.run(collectors.collect_voice_bridge(300))
+        self.assertFalse(unavail['available'])
+        self.assertEqual(unavail['status'], 'unavailable')
+        self.assertEqual(unavail['window_lines'], 300)
+        self.assertEqual(unavail['total_events'], 0)
+
     def test_empty_sample_and_unavailable_journal_are_distinct(self):
         empty = collectors.parse_model_routes('-- Journal begins --\nStarted bot service\n')
         self.assertTrue(empty['available'])

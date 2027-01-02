@@ -1124,9 +1124,72 @@ async function loadModelRoutes(parentSignal, seq = state.tabRequestSeq) {
   }
 }
 
+function renderVoiceBridge(data) {
+  const pill = $('voice-status-pill');
+  const summary = $('voice-summary');
+  const list = $('voice-reasons-list');
+  if (!pill || !summary || !list) return;
+
+  list.textContent = '';
+  const info = data && typeof data === 'object' ? data : { available: false, status: 'unavailable' };
+  if (!info.available || info.status === 'unavailable') {
+    pill.textContent = 'Unavailable';
+    pill.className = 'pill pill-bad';
+    summary.textContent = 'Journal unavailable (xiaoai-gemini.service). Refresh to retry.';
+    list.appendChild(el('span', { className: 'muted', text: 'Unavailable' }));
+    return;
+  }
+
+  const totalEvents = Number(info.total_events || 0);
+  const sampleLines = Number(info.sample_lines || 0);
+  const maxCooldown = Number(info.max_cooldown_s || 0);
+  const reasons = Array.isArray(info.by_reason) ? info.by_reason : [];
+  const last = info.last_event && typeof info.last_event === 'object' ? info.last_event : null;
+
+  if (!totalEvents) {
+    pill.textContent = 'Healthy';
+    pill.className = 'pill pill-ok';
+    summary.textContent = `Sampled ${sampleLines} lines from xiaoai-gemini.service · 0 voice bridge events recorded.`;
+    list.appendChild(el('span', { className: 'muted', text: 'No voice bridge issues in current sample' }));
+    return;
+  }
+
+  const degraded = info.status === 'degraded';
+  pill.textContent = degraded ? 'Degraded' : 'Healthy';
+  pill.className = `pill ${degraded ? 'pill-warn' : 'pill-ok'}`;
+  const lastPart = last ? ` · Last: ${String(last.stage || '-')}:${String(last.reason || '-')}` : '';
+  summary.textContent = `Sampled ${sampleLines} lines · ${totalEvents} events · Max cooldown: ${maxCooldown}s${lastPart}`;
+
+  for (const item of reasons) {
+    const label = `${String(item.stage || '-')}:${String(item.reason || '-')}`;
+    const cd = Number(item.max_cooldown_s || 0);
+    list.appendChild(
+      el('div', { className: 'diag-chip' }, [
+        el('span', { className: 'mono', text: label }),
+        el('strong', { className: 'mono', text: String(item.count ?? 0) }),
+        cd > 0 ? el('span', { className: 'muted mono', text: `max ${cd}s` }) : null,
+      ])
+    );
+  }
+}
+
+async function loadVoiceBridge(signal, seq = state.tabRequestSeq) {
+  try {
+    const data = await apiFetch('/api/voice-bridge', { signal });
+    if (!isCurrentTabRequest(seq, 'autonomy')) return;
+    renderVoiceBridge(data);
+  } catch (err) {
+    if (isAbortError(err)) return;
+    if (isCurrentTabRequest(seq, 'autonomy')) {
+      renderVoiceBridge({ available: false, status: 'unavailable' });
+    }
+  }
+}
+
 async function loadAutonomy(signal, seq = state.tabRequestSeq) {
   void loadActivity(signal);
   void loadModelRoutes(signal, seq);
+  void loadVoiceBridge(signal, seq);
   const data = await apiFetch('/api/autonomy', { signal });
   if (!isCurrentTabRequest(seq, 'autonomy')) return;
   renderAutonomy(data);

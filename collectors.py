@@ -87,6 +87,22 @@ TRANSPORT_ERROR_MARKERS = (
 MAX_ROUTE_LOG_LINE_LEN = 512
 MAX_ROUTE_LATENCY_MS = 600_000.0
 ALLOWED_ROUTE_WINDOWS = (300, 600, 1000)
+VOICE_BRIDGE_DEFAULT_LINES = 400
+VOICE_BRIDGE_MIN_LINES = 200
+VOICE_BRIDGE_MAX_LINES = 600
+VOICE_BRIDGE_MAX_COOLDOWN_S = 3600
+VOICE_BRIDGE_LINE_RE = re.compile(
+    r'^\[voice\]\s+'
+    r'stage=(?P<stage>[A-Za-z0-9_-]{1,32})\s+'
+    r'reason=(?P<reason>[A-Za-z0-9_-]{1,32})\s+'
+    r'cooldown=(?P<cooldown>\d{1,4})$'
+)
+VOICE_LEGACY_PATTERNS = (
+    (re.compile(r'^(?:\[[A-Za-z0-9_-]{1,32}\]\s+)?Mi Cloud returned a non-JSON payload\b'), 'cloud', 'non_json'),
+    (re.compile(r'^(?:\[[A-Za-z0-9_-]{1,32}\]\s+)?Mi Cloud login refresh failed\b'), 'cloud', 'login_refresh_failed'),
+    (re.compile(r'^(?:\[[A-Za-z0-9_-]{1,32}\]\s+)?Mi Cloud connection restored\b'), 'cloud', 'recovered'),
+)
+VOICE_HEALTHY_REASONS = frozenset({'ok', 'recovered', 'restored', 'ready', 'started'})
 MODEL_ROUTE_LINE_RE = re.compile(
     r'^\[Model route\]\s+'
     r'(?P<model>[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63})\s+'
@@ -1238,5 +1254,124 @@ async def collect_model_routes(lines: int = 600) -> dict[str, Any]:
             },
         }
     parsed = parse_model_routes(output)
+    parsed['window_lines'] = bounded
+    return parsed
+
+
+def clamp_voice_bridge_lines(raw: Any) -> int:
+    """Strictly clamp requested xiaoai-gemini journalctl window to [200, 600] (default 400)."""
+    if raw is None or raw == '':
+        return VOICE_BRIDGE_DEFAULT_LINES
+    try:
+        val = int(str(raw).strip())
+    except (ValueError, TypeError):
+        return VOICE_BRIDGE_DEFAULT_LINES
+    return max(VOICE_BRIDGE_MIN_LINES, min(VOICE_BRIDGE_MAX_LINES, val))
+
+
+def parse_voice_bridge(output: str) -> dict[str, Any]:
+    """Parse strictly anchored [voice] markers and legacy Mi Cloud status lines with zero raw log leakage."""
+    lines = [line for line in output.splitlines() if line and not line.startswith('-- ')]
+    by_stage: dict[str, int] = {}
+    reason_stats: dict[tuple[str, str], dict[str, int]] = {}
+    total_events = 0
+    error_events = 0
+    max_cooldown_s = 0
+    last_event: dict[str, Any] | None = None
+
+    for line in lines:
+        if len(line) > MAX_ROUTE_LOG_LINE_LEN or _CTRL_CHAR_RE.search(line):
+            continue
+        stage: str | None = None
+        reason: str | None = None
+        cooldown_s = 0
+
+        vm = VOICE_BRIDGE_LINE_RE.fullmatch(line)
+        if vm:
+            raw_cd = int(vm.group('cooldown'))
+            if raw_cd > VOICE_BRIDGE_MAX_COOLDOWN_S:
+                continue
+            stage = vm.group('stage')
+            reason = vm.group('reason')
+            cooldown_s = raw_cd
+        else:
+            for pat, legacy_stage, legacy_reason in VOICE_LEGACY_PATTERNS:
+                if pat.search(line):
+                    stage = legacy_stage
+                    reason = legacy_reason
+                    cooldown_s = 0
+                    break
+        if not stage or not reason:
+            continue
+
+        total_events += 1
+        by_stage[stage] = by_stage.get(stage, 0) + 1
+        entry = reason_stats.setdefault((stage, reason), {'count': 0, 'max_cooldown_s': 0})
+        entry['count'] += 1
+        if cooldown_s > entry['max_cooldown_s']:
+            entry['max_cooldown_s'] = cooldown_s
+        if cooldown_s > max_cooldown_s:
+            max_cooldown_s = cooldown_s
+        if reason.lower() not in VOICE_HEALTHY_REASONS:
+            error_events += 1
+        last_event = {
+            'stage': stage,
+            'reason': reason,
+            'cooldown_s': cooldown_s,
+        }
+
+    by_reason = [
+        {
+            'stage': stage,
+            'reason': reason,
+            'count': stats['count'],
+            'max_cooldown_s': stats['max_cooldown_s'],
+        }
+        for (stage, reason), stats in sorted(
+            reason_stats.items(),
+            key=lambda kv: (-kv[1]['count'], kv[0][0], kv[0][1]),
+        )
+    ]
+
+    if last_event is not None and str(last_event['reason']).lower() not in VOICE_HEALTHY_REASONS:
+        status = 'degraded'
+    elif error_events >= 3 and (last_event is None or str(last_event['reason']).lower() not in VOICE_HEALTHY_REASONS):
+        status = 'degraded'
+    else:
+        status = 'healthy'
+
+    return {
+        'available': True,
+        'status': status,
+        'sample_lines': len(lines),
+        'total_events': total_events,
+        'by_stage': by_stage,
+        'by_reason': by_reason,
+        'max_cooldown_s': max_cooldown_s,
+        'last_event': last_event,
+    }
+
+
+async def collect_voice_bridge(lines: int = VOICE_BRIDGE_DEFAULT_LINES) -> dict[str, Any]:
+    """Read last N lines of xiaoai-gemini.service journalctl and return aggregated voice bridge telemetry only."""
+    bounded = clamp_voice_bridge_lines(lines)
+    rc, output, _ = await _run_cmd(
+        'journalctl', '-u', 'xiaoai-gemini.service', '-n', str(bounded), '--no-pager', '-o', 'cat',
+        timeout=6.0,
+    )
+    if rc != 0:
+        return {
+            'available': False,
+            'status': 'unavailable',
+            'error': 'journal_unavailable',
+            'window_lines': bounded,
+            'sample_lines': 0,
+            'total_events': 0,
+            'by_stage': {},
+            'by_reason': [],
+            'max_cooldown_s': 0,
+            'last_event': None,
+        }
+    parsed = parse_voice_bridge(output)
     parsed['window_lines'] = bounded
     return parsed

@@ -625,12 +625,14 @@ class ModelRouteAdversarialTests(AioHTTPTestCase):
             'routes-heading', 'routes-status-pill', 'routes-summary', 'routes-tbody',
             'routes-fallbacks-list', 'routes-circuits-list',
             'routes-lines', 'btn-routes-refresh',
+            'voice-heading', 'voice-status-pill', 'voice-summary', 'voice-reasons-list',
             'usage-alert-bar', 'usage-alert-text', 'usage-alert-pill',
             'btn-napcat-unlock',
         ):
             self.assertIn(f'id="{required_id}"', html)
         for required_fn in (
             'renderModelRoutes', 'loadModelRoutes', 'void loadModelRoutes(signal, seq)',
+            'renderVoiceBridge', 'loadVoiceBridge', 'void loadVoiceBridge(signal, seq)', '/api/voice-bridge',
             'renderUsageAlertBar', 'routesAbortController', '/api/qq/watchdog/unlock',
             'detail_counts', 'transport_error',
         ):
@@ -651,6 +653,43 @@ class ModelRouteAdversarialTests(AioHTTPTestCase):
                 body = await resp.json()
                 self.assertEqual(str(body['window_lines']), expected)
                 self.assertIn(expected, cmd_mock.call_args.args)
+
+    async def test_voice_bridge_requires_auth_and_blocks_injected_lines(self):
+        unauth = await self.client.get('/api/voice-bridge')
+        self.assertEqual(unauth.status, 401)
+        self.assertIn('no-store', unauth.headers.get('Cache-Control', ''))
+
+        login = await self.client.post('/api/auth/login', json={'password': self._password})
+        self.assertEqual(login.status, 200)
+        fake_logs = '\n'.join([
+            '[voice] stage=tts reason=timeout cooldown=20',
+            'Mi Cloud returned a non-JSON payload PRIVATE_SPOKEN_QUESTION_TOKEN=AIzaSecret123',
+            '[voice] stage=<script> reason=xss cooldown=10',
+            '[voice] stage=model reason=bad cooldown=9999',
+            '[voice] stage=model reason=ok cooldown=0 extra=SECRET_VOICE_TRANSCRIPT',
+            'spoofed [voice] stage=cloud reason=fake cooldown=12',
+            '[voice] stage=ctrl\x07 reason=bad cooldown=1',
+            '[voice] stage=' + ('a' * 520) + ' reason=long cooldown=1',
+        ])
+        from unittest.mock import AsyncMock
+        with patch.object(collectors, '_run_cmd', new=AsyncMock(return_value=(0, fake_logs, ''))) as cmd_mock:
+            resp = await self.client.get('/api/voice-bridge?lines=9999')
+            self.assertEqual(resp.status, 200)
+            self.assertIn('no-store', resp.headers.get('Cache-Control', ''))
+            payload = await resp.json()
+            self.assertIn('600', cmd_mock.call_args.args)
+
+        serialized = json.dumps(payload)
+        for forbidden in (
+            'PRIVATE_SPOKEN_QUESTION', 'AIzaSecret123', '<script>', 'SECRET_VOICE_TRANSCRIPT',
+            'spoofed', 'fake', '9999', 'ctrl',
+        ):
+            self.assertNotIn(forbidden, serialized)
+        self.assertEqual(payload['total_events'], 2)
+        self.assertEqual(payload['status'], 'degraded')
+        self.assertEqual(payload['max_cooldown_s'], 20)
+        self.assertEqual(payload['window_lines'], 600)
+        self.assertEqual(payload['by_stage'], {'tts': 1, 'cloud': 1})
 
 
 if __name__ == '__main__':

@@ -397,6 +397,11 @@ def create_app(
         data = await collectors.collect_model_routes(lines=window)
         return web.json_response(data)
 
+    async def api_voice_bridge(request: web.Request) -> web.Response:
+        window = collectors.clamp_voice_bridge_lines(request.query.get('lines'))
+        data = await collectors.collect_voice_bridge(lines=window)
+        return web.json_response(data)
+
     async def api_config(request: web.Request) -> web.Response:
         data = await asyncio.to_thread(collectors.collect_config_summary, resolved_bot_dir)
         return web.json_response(data)
@@ -559,6 +564,7 @@ def create_app(
     app.router.add_get('/api/autonomy', api_autonomy)
     app.router.add_get('/api/autonomy/diagnostics', api_autonomy_diagnostics)
     app.router.add_get('/api/model-routes', api_model_routes)
+    app.router.add_get('/api/voice-bridge', api_voice_bridge)
     app.router.add_get('/api/config', api_config)
     app.router.add_get('/api/activity', api_activity)
     app.router.add_get('/api/logs', api_logs)
